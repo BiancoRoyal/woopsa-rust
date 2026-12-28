@@ -13,3 +13,4 @@ Cargo.lock
 coverage/
 /interop/**/bin/
 /interop/**/obj/
+/interop/**/node_modules/

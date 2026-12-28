@@ -41,6 +41,13 @@ cargo test --all-features     # server + client + tls, incl. integration tests
 CI additionally runs the matrix on ubuntu/macos/windows and an MSRV check
 (see `rust-version` in `Cargo.toml`).
 
+## Dependencies
+
+Use the current stable release of packages that are maintained and widely used
+in the community, with as few features as needed. They must build with the
+`rust-version` in `Cargo.toml`. CI rejects packages with known vulnerabilities
+and unmaintained ones (`cargo audit`).
+
 ## Wire-compatibility checklist
 
 Any change touching the protocol surface must answer these:

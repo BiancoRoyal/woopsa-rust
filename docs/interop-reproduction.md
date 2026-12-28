@@ -1,109 +1,41 @@
-# Reproducing the interop results
-
-The results in [`COMPATIBILITY.md`](COMPATIBILITY.md) were produced with the
-`woopsa-ctt` compliance test tool against three servers. This document pins
-the exact commands so the run can be repeated.
-
-## Prerequisites
-
-- Rust stable (MSRV 1.85) — for the Rust server and the CTT
-- .NET SDK — for the C# reference server
-- Node.js — for the JavaScript reference server
-
-## 1. Rust server (this crate)
+# Reproducing the interoperability checks
 
 ```sh
-cargo run --example weather_station --features server 8085
+interop/run.sh
 ```
 
-## 2. C# reference server (DemoServer)
+builds everything, starts one server per row, exchanges real data and prints a
+line per check; exit code 0 means that all passed. It takes about a minute and
+needs cargo, the .NET 10 SDK, Node.js and curl. CI runs the same script.
 
-```sh
-git clone --depth 1 https://github.com/woopsa-protocol/Woopsa.git woopsa-cs
-cd woopsa-cs/Sources/DotNet/WoopsaDemoServer
-```
-
-Patches applied for the headless interop run (upstream PR candidates):
-
-| Patch | Reason |
+| Part | What it is |
 |---|---|
-| `<TargetFramework>net10.0</TargetFramework>` | netcoreapp3.1 is EOL; no code changes required to build |
-| `new WoopsaServer(root, 8899)` | fixed port for the harness |
-| interactive `Console.ReadLine()` loop → sleep loop | headless environments crash on `ReadLine` at EOF |
+| `examples/weather_station.rs` | Rust server |
+| `examples/interop_check.rs` | Rust client: all verbs, MultiRequest, subscriptions |
+| `src/bin/ctt.rs` (`woopsa-ctt`) | compliance test tool for any WOOPSA server |
+| `interop/csharp-client` | original C# `WoopsaClient`, compares every value sent and received |
+| `interop/csharp-server` | original C# `WoopsaServer` |
+| `interop/js-server` | original JavaScript `WoopsaServer` |
+
+The originals come from their official packages, unmodified. One exception: the
+C# client cannot be given a certificate to trust, so for HTTPS the program
+replaces its private `HttpClient`; the protocol code stays original.
+
+## Single parts
+
+All Rust programs and the C# client read `WOOPSA_USER`, `WOOPSA_PASS` and, for
+HTTPS, `WOOPSA_CA_FILE`.
 
 ```sh
-dotnet run   # serves on http://127.0.0.1:8899/woopsa/
+cargo run --example weather_station --features server -- 8085
+cargo run --bin woopsa-ctt --features client -- http://127.0.0.1:8085/woopsa
+dotnet run --project interop/csharp-client -- http://127.0.0.1:8085/woopsa
+
+dotnet run --project interop/csharp-server -- 8899
+WOOPSA_URL=http://127.0.0.1:8899/woopsa cargo run --example interop_check --features server,client
+
+(cd interop/js-server && npm install && node server.js 8898)
 ```
 
-## 3. JavaScript reference server
-
-```sh
-git clone --depth 1 https://github.com/woopsa-protocol/Woopsa.git woopsa-cs
-cd woopsa-cs/Sources/JavaScript/nodejs
-npm install                 # express, body-parser, basic-auth (pinned 2015 versions)
-# patch demos/simple-server.js: port 80 -> 8898
-node demos/simple-server.js # serves on http://127.0.0.1:8898/woopsa/
-```
-
-Note: the demo fluctuates `Temperature` every 20 ms — useful for subscription
-checks; it expects the trailing-slash meta URL (`/woopsa/meta/`).
-
-## 4. Run the CTT
-
-```sh
-cargo run --bin woopsa-ctt --features client -- http://127.0.0.1:8085/woopsa  # Rust
-cargo run --bin woopsa-ctt --features client -- http://127.0.0.1:8899/woopsa  # C#
-cargo run --bin woopsa-ctt --features client -- http://127.0.0.1:8898/woopsa  # JS
-```
-
-Exit code `0` = all checks green. Documented reference deviations report as
-SKIP, never as FAIL; any FAIL means non-conformance of the server under test.
-
-## 5. Full Rust client ↔ C# server interop (beyond the CTT)
-
-```sh
-# with the C# server running on 8899:
-cargo run --example interop_check --features server,client
-```
-
-Exercises meta/read/write/invoke, MultiRequest and the complete subscription
-cycle including change notifications against the reference server.
-
-## 6. C# client → Rust server
-
-The CTT uses this crate's own client and therefore cannot notice when a foreign
-client phrases its requests differently. This run sends real data with the
-original `WoopsaClient` and compares it with what the Rust server holds:
-
-```sh
-cargo run --example weather_station --features server -- 8085 &
-cd interop/csharp-client
-dotnet run -p:WoopsaDll=<woopsa-cs>/Sources/DotNet/WoopsaDemoServer/bin/Debug/net10.0/Woopsa.dll \
-  -- http://127.0.0.1:8085/woopsa
-```
-
-Expected last line: `C# CLIENT -> RUST SERVER: ALL OK`.
-
-## 7. With authentication and HTTPS
-
-`weather_station`, `woopsa-ctt`, `interop_check` and the C# client read the same
-variables: `WOOPSA_USER`, `WOOPSA_PASS`, and `WOOPSA_CA_FILE` for HTTPS.
-
-```sh
-export WOOPSA_USER=operator WOOPSA_PASS=secret
-
-# C# client and CTT -> Rust server over HTTPS (the server writes ca.pem)
-export WOOPSA_CA_FILE=$PWD/ca.pem
-cargo run --example weather_station --features tls -- 8443 &
-cargo run --bin woopsa-ctt --features client -- https://127.0.0.1:8443/woopsa
-(cd interop/csharp-client && dotnet run -p:WoopsaDll=<Woopsa.dll> -- https://127.0.0.1:8443/woopsa)
-unset WOOPSA_CA_FILE
-
-# Rust client -> C# server
-(cd interop/csharp-server && dotnet run -p:WoopsaDll=<Woopsa.dll> -- 8897 operator secret) &
-WOOPSA_URL=http://127.0.0.1:8897/woopsa \
-  cargo run --example interop_check --features server,client
-```
-
-The original C# client cannot be given a certificate to trust. For HTTPS the
-program replaces its private `HttpClient`; the protocol code stays original.
+`woopsa-ctt` reports documented deviations of the reference servers as SKIP with
+the reason. Any FAIL means that the server under test does not conform.

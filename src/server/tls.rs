@@ -56,5 +56,5 @@ pub async fn serve_tls(
 pub fn generate_self_signed_cert(names: &[&str]) -> io::Result<(String, String)> {
     let names: Vec<String> = names.iter().map(|name| (*name).to_string()).collect();
     let certified = rcgen::generate_simple_self_signed(names).map_err(invalid)?;
-    Ok((certified.key_pair.serialize_pem(), certified.cert.pem()))
+    Ok((certified.signing_key.serialize_pem(), certified.cert.pem()))
 }

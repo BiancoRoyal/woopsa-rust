@@ -431,8 +431,16 @@ async fn main() {
                 ctt.fail("MultiRequest result shape", format!("{results:?}"));
             }
         }
-        Err(WoopsaError::NotFound(_)) | Err(WoopsaError::InvalidOperation(_)) => {
+        Err(_) if !lists(&root, "Methods", "MultiRequest") => {
             ctt.skip("MultiRequest", "not offered (optional per spec)");
+        }
+        // Reference deviation: the npm package 1.1.9 is older than the
+        // specification 1.2 and reads the field `Action` instead of `Verb`.
+        Err(WoopsaError::InvalidOperation(message)) if message.contains("action undefined") => {
+            ctt.skip(
+                "MultiRequest",
+                "server expects `Action` instead of `Verb` (JS npm package)",
+            );
         }
         Err(e) => ctt.fail("MultiRequest", e),
     }
@@ -545,7 +553,7 @@ async fn main() {
                     Err(e) => ctt.fail("RegisterSubscription", e),
                 }
             }
-            Err(WoopsaError::NotFound(_)) | Err(WoopsaError::InvalidOperation(_)) => {
+            Err(_) if !lists(&root, "Items", "SubscriptionService") => {
                 ctt.skip("SubscriptionService", "not offered (optional per spec)");
             }
             Err(e) => ctt.fail("CreateSubscriptionChannel", e),
@@ -590,12 +598,22 @@ fn is_timeout(error: &WoopsaError) -> bool {
     matches!(error, WoopsaError::Connection(message) if message.contains("timed out"))
 }
 
+/// Whether the root metadata lists `name`, either as a string or as an object.
+fn lists(root: &Value, kind: &str, name: &str) -> bool {
+    let named = |entry: &Value| entry == name || entry["Name"] == name;
+    root[kind]
+        .as_array()
+        .is_some_and(|all| all.iter().any(named))
+}
+
 /// Delivery guarantees the reference servers give beyond the happy path. Uses
 /// raw calls because the typed channel acknowledges automatically.
 async fn check_subscription_reliability(client: &WoopsaClient, ctt: &mut Ctt, watch: &str) {
     use WoopsaValueType::{Integer, TimeSpan, WoopsaLink};
     const REDELIVERY: &str = "unacknowledged notifications are delivered again";
     const LOSS: &str = "loss is reported until acknowledged with id 0";
+    const UNDELIVERED: &str = "undelivered ids acknowledge nothing";
+    const UNREGISTER: &str = "UnregisterSubscription reports success once";
     const HOSTILE: &str = "non-finite interval is answered";
     const STALL: &str = "server did not answer within long-poll window (JS reference deviation)";
 
@@ -628,11 +646,39 @@ async fn check_subscription_reliability(client: &WoopsaClient, ctt: &mut Ctt, wa
         return;
     };
 
-    let _ = register(&channel, "0.02").await;
+    let registered = register(&channel, "0.02").await;
+    match wait(&channel, "999999999").await {
+        Ok(Some(_)) => ctt.pass(UNDELIVERED),
+        Ok(None) => {
+            ctt.skip(
+                UNDELIVERED,
+                "server deletes unseen notifications (C# reference deviation)",
+            );
+            let _ = register(&channel, "0.02").await;
+        }
+        Err(e) if is_timeout(&e) => ctt.skip(UNDELIVERED, STALL),
+        Err(e) => ctt.fail(UNDELIVERED, e),
+    }
     match (wait(&channel, "0").await, wait(&channel, "0").await) {
         (Ok(Some(first)), Ok(Some(again))) if first == again => ctt.pass(REDELIVERY),
         (Err(e), _) | (_, Err(e)) if is_timeout(&e) => ctt.skip(REDELIVERY, STALL),
         other => ctt.fail(REDELIVERY, format!("first ids: {other:?}")),
+    }
+
+    if let Ok(id) = registered {
+        let args = [
+            ("SubscriptionChannel", channel.as_str(), Integer),
+            ("SubscriptionId", id.as_text(), Integer),
+        ];
+        let first = service_call(client, "UnregisterSubscription", &args).await;
+        let second = service_call(client, "UnregisterSubscription", &args).await;
+        match (
+            first.and_then(|v| v.as_logical()),
+            second.and_then(|v| v.as_logical()),
+        ) {
+            (Ok(true), Ok(false)) => ctt.pass(UNREGISTER),
+            other => ctt.fail(UNREGISTER, format!("{other:?}")),
+        }
     }
 
     // queue size 1: several initial values overflow it

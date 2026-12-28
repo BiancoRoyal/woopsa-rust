@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use crate::error::WoopsaError;
@@ -43,6 +43,10 @@ pub struct SubscriptionConfig {
     pub channel_lifetime: Duration,
     /// How often channel timeouts are checked. C# default: 60 s.
     pub channel_lifetime_check_interval: Duration,
+    /// URLs including the route prefix under which clients reach this server,
+    /// e.g. `http://plant.example/woopsa`. A `PropertyLink` may name one of
+    /// them; links to any other server are rejected. Default: none.
+    pub server_urls: Vec<String>,
 }
 
 impl Default for SubscriptionConfig {
@@ -51,6 +55,7 @@ impl Default for SubscriptionConfig {
             wait_notification_timeout: Duration::from_secs(5),
             channel_lifetime: Duration::from_secs(20 * 60),
             channel_lifetime_check_interval: Duration::from_secs(60),
+            server_urls: Vec::new(),
         }
     }
 }
@@ -89,7 +94,7 @@ struct Subscription {
     /// Last sampled value — only changed values are notified (C# `IsSameValue`).
     last_value: Option<WoopsaValue>,
     /// Sampled values waiting for the next publish tick.
-    pending: Vec<WoopsaValue>,
+    pending: VecDeque<WoopsaValue>,
     /// Whether this subscription runs in last-published-value-only mode.
     last_published_only: bool,
     /// Sampling task; `None` for one-shot subscriptions.
@@ -108,6 +113,8 @@ struct Channel {
     subscriptions: HashMap<i64, Subscription>,
     queue: VecDeque<QueuedNotification>,
     capacity: usize,
+    /// Id of the last notification handed to the client, 0 before the first.
+    last_delivered_id: i64,
     /// Set on overflow, cleared only by the client's explicit acknowledgement.
     notifications_lost: bool,
     /// Last *client* activity; publishing does not keep a channel alive.
@@ -303,6 +310,7 @@ impl SubscriptionService {
                 subscriptions: HashMap::new(),
                 queue: VecDeque::new(),
                 capacity: notification_queue_size.max(1) as usize,
+                last_delivered_id: 0,
                 notifications_lost: false,
                 last_used: std::time::Instant::now(),
             },
@@ -329,7 +337,7 @@ impl SubscriptionService {
 
         let link = WoopsaLink::parse(property_link)?;
         // Ignoring the server part would deliver the values of another property.
-        if link.server_url.is_some() {
+        if link.server_url.is_some_and(|url| !self.is_own_url(&url)) {
             return Err(WoopsaError::invalid_operation(format!(
                 "Cannot subscribe to a property of another server: {property_link}"
             )));
@@ -395,6 +403,14 @@ impl SubscriptionService {
         Ok(id)
     }
 
+    fn is_own_url(&self, url: &str) -> bool {
+        let same = |own: &String| {
+            own.trim_end_matches('/')
+                .eq_ignore_ascii_case(url.trim_end_matches('/'))
+        };
+        self.config.server_urls.iter().any(same)
+    }
+
     /// UnregisterSubscription(SubscriptionChannel, SubscriptionId) → Logical.
     pub fn unregister(&self, channel_id: i64, subscription_id: i64) -> Result<bool, WoopsaError> {
         let mut inner = self.shared.inner.lock().unwrap();
@@ -439,7 +455,9 @@ impl SubscriptionService {
                     "Notifications have been lost because the queue was full. Acknowledge the \
                      error by calling WaitNotification with LastNotificationId = 0",
                 ));
-            } else {
+            } else if is_acknowledged(last_notification_id, channel.last_delivered_id) {
+                // Only what was delivered can be acknowledged; any other id
+                // would delete notifications the client has never seen.
                 while channel
                     .queue
                     .front()
@@ -450,10 +468,12 @@ impl SubscriptionService {
             }
 
             if !channel.queue.is_empty() {
+                let delivered = &mut channel.last_delivered_id;
                 let batch = channel
                     .queue
                     .iter()
                     .take(MAX_GROUPED_NOTIFICATION_COUNT)
+                    .inspect(|n| *delivered = n.id)
                     .map(|n| {
                         json!({
                             "Value": value_result(&n.value),
@@ -564,7 +584,7 @@ async fn run_sampler(
 /// C# stamps the value at enqueue time when it carries no time stamp.
 fn stamped(value: WoopsaValue) -> WoopsaValue {
     if value.timestamp().is_none() {
-        value.with_timestamp(Utc::now())
+        value.with_timestamp(Timestamp::now())
     } else {
         value
     }
@@ -577,11 +597,10 @@ fn sample(shared: &Shared, target: &SampledProperty) {
         return;
     };
     let mut inner = shared.inner.lock().unwrap();
-    let Some(subscription) = inner
-        .channels
-        .get_mut(&target.channel_id)
-        .and_then(|channel| channel.subscriptions.get_mut(&target.subscription_id))
-    else {
+    let Some(channel) = inner.channels.get_mut(&target.channel_id) else {
+        return;
+    };
+    let Some(subscription) = channel.subscriptions.get_mut(&target.subscription_id) else {
         return;
     };
     let unchanged = subscription.last_value.as_ref().is_some_and(|last| {
@@ -594,8 +613,12 @@ fn sample(shared: &Shared, target: &SampledProperty) {
     subscription.last_value = Some(value.clone());
     if subscription.last_published_only {
         subscription.pending.clear();
+    } else if subscription.pending.len() >= channel.capacity {
+        // It would not fit into the queue either; do not collect it until then.
+        subscription.pending.pop_front();
+        channel.notifications_lost = true;
     }
-    subscription.pending.push(value);
+    subscription.pending.push_back(value);
 }
 
 /// Move the pending values of one subscription into the channel queue,

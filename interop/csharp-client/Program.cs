@@ -1,7 +1,7 @@
 // Drives the original C# WoopsaClient against the Rust weather_station example
 // and compares every value sent with what the server holds and sends back.
 // WOOPSA_USER, WOOPSA_PASS and WOOPSA_CA_FILE add authentication and HTTPS.
-// Usage: see docs/interop-reproduction.md, section 6.
+// Started by interop/run.sh.
 using System.Collections.Specialized;
 using System.Globalization;
 using System.Net;

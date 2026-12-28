@@ -4,7 +4,8 @@
 //! doubles as its protocol serialization, plus an optional time stamp marking when
 //! the value became effective.
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::SignedDuration;
+pub use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -104,7 +105,7 @@ impl fmt::Display for WoopsaValueType {
 pub struct WoopsaValue {
     as_text: String,
     value_type: WoopsaValueType,
-    timestamp: Option<DateTime<Utc>>,
+    timestamp: Option<Timestamp>,
 }
 
 impl WoopsaValue {
@@ -185,13 +186,13 @@ impl WoopsaValue {
 
     /// Time stamp marking when this value became effective.
     #[must_use]
-    pub fn timestamp(&self) -> Option<DateTime<Utc>> {
+    pub fn timestamp(&self) -> Option<Timestamp> {
         self.timestamp
     }
 
     /// Attach a time stamp.
     #[must_use]
-    pub fn with_timestamp(mut self, timestamp: DateTime<Utc>) -> Self {
+    pub fn with_timestamp(mut self, timestamp: Timestamp) -> Self {
         self.timestamp = Some(timestamp);
         self
     }
@@ -229,7 +230,7 @@ impl WoopsaValue {
     }
 
     /// Typed access: date time.
-    pub fn as_datetime(&self) -> Result<DateTime<Utc>, WoopsaError> {
+    pub fn as_datetime(&self) -> Result<Timestamp, WoopsaError> {
         match self.value_type {
             WoopsaValueType::DateTime => parse_date_time(&self.as_text),
             other => Err(WoopsaError::wrong_type(other, WoopsaValueType::DateTime)),
@@ -280,25 +281,29 @@ fn parse_finite(text: &str, value_type: WoopsaValueType) -> Result<f64, WoopsaEr
 }
 
 /// ISO-8601 as in ECMAScript 5.1, section 15.9.1.15 (the format the WOOPSA
-/// specification refers to): month, day, time, seconds and offset are optional.
-fn parse_date_time(text: &str) -> Result<DateTime<Utc>, WoopsaError> {
-    let parse = |text: &str| DateTime::parse_from_rfc3339(text).map(|d| d.with_timezone(&Utc));
-    parse(text)
+/// specification refers to): month, day, time, seconds and offset are optional,
+/// years may have a sign and six digits, and `24:00` ends the day.
+pub(crate) fn parse_date_time(text: &str) -> Result<Timestamp, WoopsaError> {
+    text.parse()
         .or_else(|_| {
             let (date, time) = text.split_once('T').unwrap_or((text, "00:00"));
-            let date = match date.len() {
-                4 => format!("{date}-01-01"),
-                7 => format!("{date}-01"),
-                _ => date.to_string(),
+            let missing = match date.trim_start_matches(['+', '-']).matches('-').count() {
+                0 => "-01-01",
+                1 => "-01",
+                _ => "",
             };
             let (clock, offset) = match time.find(['Z', '+', '-']) {
                 Some(at) => time.split_at(at),
                 None => (time, "Z"),
             };
-            let seconds = if clock.len() == 5 { ":00" } else { "" };
-            parse(&format!("{date}T{clock}{seconds}{offset}"))
+            let end_of_day = clock
+                .strip_prefix("24:00")
+                .is_some_and(|rest| rest.chars().all(|c| matches!(c, ':' | '.' | '0')));
+            let clock = if end_of_day { "00:00" } else { clock };
+            let start: Timestamp = format!("{date}{missing}T{clock}{offset}").parse()?;
+            start.checked_add(SignedDuration::from_hours(if end_of_day { 24 } else { 0 }))
         })
-        .map_err(|_| WoopsaError::cast(WoopsaValueType::DateTime, text))
+        .map_err(|_: jiff::Error| WoopsaError::cast(WoopsaValueType::DateTime, text))
 }
 
 impl From<bool> for WoopsaValue {
@@ -337,9 +342,9 @@ impl From<String> for WoopsaValue {
     }
 }
 
-impl From<DateTime<Utc>> for WoopsaValue {
-    fn from(v: DateTime<Utc>) -> Self {
-        WoopsaValue::new_unchecked(v.to_rfc3339(), WoopsaValueType::DateTime)
+impl From<Timestamp> for WoopsaValue {
+    fn from(v: Timestamp) -> Self {
+        WoopsaValue::new_unchecked(v.to_string(), WoopsaValueType::DateTime)
     }
 }
 
@@ -357,8 +362,8 @@ impl fmt::Display for WoopsaValue {
 
 /// ISO-8601 rendering used on the wire for time stamps (equal to the C# "o" round-trip format).
 #[must_use]
-pub fn timestamp_to_wire(timestamp: &DateTime<Utc>) -> String {
-    timestamp.to_rfc3339_opts(SecondsFormat::Micros, true)
+pub fn timestamp_to_wire(timestamp: &Timestamp) -> String {
+    format!("{timestamp:.6}")
 }
 
 #[cfg(test)]
@@ -436,7 +441,7 @@ mod tests {
             v.as_duration().unwrap(),
             std::time::Duration::from_millis(1500)
         );
-        let now = Utc::now();
+        let now = Timestamp::now();
         let v = WoopsaValue::from(now);
         assert_eq!(v.as_datetime().unwrap(), now);
     }

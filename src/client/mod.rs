@@ -11,7 +11,7 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::Value;
 
 use crate::error::WoopsaError;
-use crate::value::{WoopsaValue, WoopsaValueType};
+use crate::value::{WoopsaValue, WoopsaValueType, parse_date_time};
 
 /// A WOOPSA client bound to a server URL (including the route prefix,
 /// e.g. `http://localhost:8080/woopsa`).
@@ -341,9 +341,9 @@ pub fn parse_value_envelope(json: &Value) -> Result<WoopsaValue, WoopsaError> {
 
     let mut value = WoopsaValue::new_unchecked(as_text, value_type);
     if let Some(ts) = json.get("TimeStamp").and_then(Value::as_str) {
-        let dt = chrono::DateTime::parse_from_rfc3339(ts)
-            .map_err(|e| WoopsaError::other(format!("Invalid TimeStamp: {e}")))?;
-        value = value.with_timestamp(dt.with_timezone(&chrono::Utc));
+        let timestamp = parse_date_time(ts)
+            .map_err(|_| WoopsaError::other(format!("Invalid TimeStamp: {ts}")))?;
+        value = value.with_timestamp(timestamp);
     }
     Ok(value)
 }

@@ -37,12 +37,12 @@ See [docs/ROADMAP-v1.2.x.md](docs/ROADMAP-v1.2.x.md) for the full plan.
       defaults
 - [x] 1.2.1: HTTP Basic Auth (C# `WWWAuthenticator` model), TLS, client
       timeouts/reconnect
-- [ ] before 1.2.1: decide on `chrono` (reported as unmaintained,
-      RUSTSEC-2026-0543); its `DateTime<Utc>` is part of the public API, so a
-      replacement such as `jiff` is a breaking change
+- [x] 1.2.1: `jiff` replaces `chrono` (reported as unmaintained,
+      RUSTSEC-2026-0543); a test for every normative clause; interop run with
+      the C# and JavaScript originals in CI
 - [ ] v0.5: `woopsa-derive` proc-macro, blocking client, subscribe-callback API
 - [ ] v1.0: production hardening (soak tests, tracing, benchmarks, stable API)
-- [ ] v1.2.0: formal compatibility matrix (`docs/COMPATIBILITY.md`)
+- [x] 1.2.1: formal compatibility matrix (`docs/COMPATIBILITY.md`)
 - [ ] automated release process (publish on tag)
 - [ ] example `isa95_job_order`: receive an ISA-95 JobOrder and return the
       matching JobOrderResponse as JSON (`JsonData` methods/properties),

@@ -16,7 +16,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -30,28 +30,39 @@ jobs:
         run: cargo test
       - name: Test (all features)
         run: cargo test --all-features
-      - name: Compliance test tool against the Rust server
-        if: runner.os == 'Linux'
-        run: |
-          cargo build --all-features --bins --examples
-          target/debug/examples/weather_station 8085 &
-          curl --retry 20 --retry-delay 1 --retry-connrefused -sf http://127.0.0.1:8085/woopsa/meta
-          target/debug/woopsa-ctt http://127.0.0.1:8085/woopsa
-      - name: Compliance test tool with authentication and HTTPS
-        if: runner.os == 'Linux'
-        env:
-          WOOPSA_USER: operator
-          WOOPSA_PASS: ci-only
-          WOOPSA_CA_FILE: ${{ runner.temp }}/ca.pem
-        run: |
-          target/debug/examples/weather_station 8443 &
-          curl --retry 20 --retry-delay 1 --retry-all-errors -sf --cacert "$WOOPSA_CA_FILE" -u "$WOOPSA_USER:$WOOPSA_PASS" https://127.0.0.1:8443/woopsa/meta
-          target/debug/woopsa-ctt https://127.0.0.1:8443/woopsa
 
   msrv:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.85.0
       - name: Check (all features, MSRV)
         run: cargo check --all-features
+
+  interop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Exchange data with the C# and JavaScript originals
+        run: interop/run.sh
+
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      # check what users of the current stable Rust get, not the MSRV versions
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: allow
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Known vulnerabilities and unmaintained packages
+        run: cargo generate-lockfile && cargo audit --deny warnings

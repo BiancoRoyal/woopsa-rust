@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, date_time_ymd};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, date_time_ymd};
 use woopsa::WoopsaError;
 use woopsa::client::{SubscriptionChannel, WoopsaClient};
 use woopsa::object::WoopsaObject;
@@ -36,7 +36,7 @@ fn client(port: u16, root: &str) -> WoopsaClient {
 }
 
 struct Ca {
-    key: KeyPair,
+    issuer: Issuer<'static, KeyPair>,
     certificate: rcgen::Certificate,
 }
 
@@ -46,7 +46,11 @@ impl Ca {
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let key = KeyPair::generate().unwrap();
         let certificate = params.self_signed(&key).unwrap();
-        Ca { key, certificate }
+        let issuer = Issuer::new(params, key);
+        Ca {
+            issuer,
+            certificate,
+        }
     }
 
     /// Key and certificate of a server called `name`, valid until `year`.
@@ -55,7 +59,7 @@ impl Ca {
         params.not_before = date_time_ymd(2020, 1, 1);
         params.not_after = date_time_ymd(year, 1, 1);
         let key = KeyPair::generate().unwrap();
-        let certificate = params.signed_by(&key, &self.certificate, &self.key);
+        let certificate = params.signed_by(&key, &self.issuer);
         (key.serialize_pem(), certificate.unwrap().pem())
     }
 }
