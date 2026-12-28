@@ -41,3 +41,11 @@ See [docs/ROADMAP-v1.2.x.md](docs/ROADMAP-v1.2.x.md) for the full plan.
 - [ ] v1.0: production hardening (soak tests, tracing, benchmarks, stable API)
 - [ ] v1.2.0: formal compatibility matrix (`docs/COMPATIBILITY.md`)
 - [ ] automated release process (publish on tag)
+- [ ] example `isa95_job_order`: receive an ISA-95 JobOrder and return the
+      matching JobOrderResponse as JSON (`JsonData` methods/properties),
+      structured like the ISA-95 job types used by OPC UA for Machinery
+  - goal: a data model compatible with the OPC UA Machinery specs, covering
+    Jobs (job management), Energy, Result (result transfer) and ProcessValues
+  - check field names and state values against the published specs/NodeSets
+  - prove it with real data: send a job order, follow its state through a
+    subscription, receive the response, compare content on both sides
