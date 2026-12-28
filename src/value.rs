@@ -1,0 +1,410 @@
+//! WOOPSA value types and values (spec v1.2.1).
+//!
+//! Every value carries a textual representation ([`WoopsaValue::as_text`]) that
+//! doubles as its protocol serialization, plus an optional time stamp marking when
+//! the value became effective.
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use crate::error::WoopsaError;
+
+/// The ten value types defined by the WOOPSA specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WoopsaValueType {
+    /// Absence of data, e.g. the return type of `void` methods.
+    Null,
+    /// Boolean `true`/`false`.
+    Logical,
+    /// 64-bit integer.
+    Integer,
+    /// Floating-point real number.
+    Real,
+    /// A moment in time (ISO-8601 on the wire).
+    DateTime,
+    /// A duration of time (seconds, as JSON number on the wire).
+    TimeSpan,
+    /// A character string.
+    Text,
+    /// Link to another element, `{server-url}#{woopsa-path}`.
+    WoopsaLink,
+    /// Any data represented in JSON.
+    JsonData,
+    /// URL to a resource external to the Woopsa server.
+    ResourceUrl,
+}
+
+impl WoopsaValueType {
+    /// Wire name as used in JSON payloads (matches the C# reference exactly).
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WoopsaValueType::Null => "Null",
+            WoopsaValueType::Logical => "Logical",
+            WoopsaValueType::Integer => "Integer",
+            WoopsaValueType::Real => "Real",
+            WoopsaValueType::DateTime => "DateTime",
+            WoopsaValueType::TimeSpan => "TimeSpan",
+            WoopsaValueType::Text => "Text",
+            WoopsaValueType::WoopsaLink => "WoopsaLink",
+            WoopsaValueType::JsonData => "JsonData",
+            WoopsaValueType::ResourceUrl => "ResourceUrl",
+        }
+    }
+
+    /// Parse the wire name. Case-sensitive, like `Enum.Parse` in the reference.
+    pub fn from_wire_name(name: &str) -> Result<Self, WoopsaError> {
+        match name {
+            "Null" => Ok(WoopsaValueType::Null),
+            "Logical" => Ok(WoopsaValueType::Logical),
+            "Integer" => Ok(WoopsaValueType::Integer),
+            "Real" => Ok(WoopsaValueType::Real),
+            "DateTime" => Ok(WoopsaValueType::DateTime),
+            "TimeSpan" => Ok(WoopsaValueType::TimeSpan),
+            "Text" => Ok(WoopsaValueType::Text),
+            "WoopsaLink" => Ok(WoopsaValueType::WoopsaLink),
+            "JsonData" => Ok(WoopsaValueType::JsonData),
+            "ResourceUrl" => Ok(WoopsaValueType::ResourceUrl),
+            other => Err(WoopsaError::invalid_operation(format!(
+                "Unknown Woopsa value type: {other}"
+            ))),
+        }
+    }
+
+    /// Whether the JSON representation of a value of this type is a quoted string.
+    ///
+    /// Mirrors `MustQuote` of the C# reference: `JsonData`, `Real`, `Integer`,
+    /// `Logical` and `TimeSpan` are emitted as raw JSON, everything else is quoted.
+    #[must_use]
+    pub fn is_quoted_on_wire(&self) -> bool {
+        !matches!(
+            self,
+            WoopsaValueType::JsonData
+                | WoopsaValueType::Real
+                | WoopsaValueType::Integer
+                | WoopsaValueType::Logical
+                | WoopsaValueType::TimeSpan
+        )
+    }
+}
+
+impl fmt::Display for WoopsaValueType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A WOOPSA value: textual representation, type and optional time stamp.
+///
+/// The canonical in-memory representation is [`WoopsaValue::as_text`]; for
+/// [`WoopsaValueType::JsonData`] the text holds the serialized JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WoopsaValue {
+    as_text: String,
+    value_type: WoopsaValueType,
+    timestamp: Option<DateTime<Utc>>,
+}
+
+impl WoopsaValue {
+    /// The null value. Note that the C# reference serializes `Null` with an
+    /// empty text (not JSON `null`); we follow the reference for interoperability.
+    #[must_use]
+    pub fn null() -> Self {
+        WoopsaValue {
+            as_text: String::new(),
+            value_type: WoopsaValueType::Null,
+            timestamp: None,
+        }
+    }
+
+    /// Create a value without validating the text against the type.
+    #[must_use]
+    pub fn new_unchecked(as_text: impl Into<String>, value_type: WoopsaValueType) -> Self {
+        WoopsaValue {
+            as_text: as_text.into(),
+            value_type,
+            timestamp: None,
+        }
+    }
+
+    /// Create a value, validating that the text parses as the given type.
+    ///
+    /// Mirrors `WoopsaValue.CreateChecked` of the reference implementation.
+    pub fn new_checked(as_text: &str, value_type: WoopsaValueType) -> Result<Self, WoopsaError> {
+        match value_type {
+            WoopsaValueType::Integer => as_text
+                .parse::<i64>()
+                .map(|_| ())
+                .map_err(|_| WoopsaError::cast(value_type, as_text)),
+            WoopsaValueType::Real | WoopsaValueType::TimeSpan => as_text
+                .parse::<f64>()
+                .map(|_| ())
+                .map_err(|_| WoopsaError::cast(value_type, as_text)),
+            WoopsaValueType::Logical => match as_text {
+                "true" | "false" => Ok(()),
+                _ => Err(WoopsaError::cast(value_type, as_text)),
+            },
+            WoopsaValueType::DateTime => DateTime::parse_from_rfc3339(as_text)
+                .map(|_| ())
+                .map_err(|_| WoopsaError::cast(value_type, as_text)),
+            WoopsaValueType::Null
+            | WoopsaValueType::Text
+            | WoopsaValueType::WoopsaLink
+            | WoopsaValueType::JsonData
+            | WoopsaValueType::ResourceUrl => Ok(()),
+        }?;
+        Ok(WoopsaValue {
+            as_text: as_text.to_owned(),
+            value_type,
+            timestamp: None,
+        })
+    }
+
+    /// Create a JsonData value from a serializable payload.
+    #[cfg(any(feature = "server", feature = "client"))]
+    pub fn from_json_value(json: serde_json::Value) -> Result<Self, WoopsaError> {
+        serde_json::to_string(&json)
+            .map(|text| WoopsaValue {
+                as_text: text,
+                value_type: WoopsaValueType::JsonData,
+                timestamp: None,
+            })
+            .map_err(|e| WoopsaError::invalid_operation(format!("Cannot serialize JsonData: {e}")))
+    }
+
+    /// Canonical textual representation. For JsonData holds the serialized JSON.
+    #[must_use]
+    pub fn as_text(&self) -> &str {
+        &self.as_text
+    }
+
+    /// Value type.
+    #[must_use]
+    pub fn value_type(&self) -> WoopsaValueType {
+        self.value_type
+    }
+
+    /// Time stamp marking when this value became effective.
+    #[must_use]
+    pub fn timestamp(&self) -> Option<DateTime<Utc>> {
+        self.timestamp
+    }
+
+    /// Attach a time stamp.
+    #[must_use]
+    pub fn with_timestamp(mut self, timestamp: DateTime<Utc>) -> Self {
+        self.timestamp = Some(timestamp);
+        self
+    }
+
+    /// Typed access: logical.
+    pub fn as_logical(&self) -> Result<bool, WoopsaError> {
+        match self.value_type {
+            WoopsaValueType::Logical if self.as_text == "true" => Ok(true),
+            WoopsaValueType::Logical if self.as_text == "false" => Ok(false),
+            WoopsaValueType::Logical => Err(WoopsaError::cast(self.value_type, &self.as_text)),
+            other => Err(WoopsaError::wrong_type(other, WoopsaValueType::Logical)),
+        }
+    }
+
+    /// Typed access: integer.
+    pub fn as_i64(&self) -> Result<i64, WoopsaError> {
+        match self.value_type {
+            WoopsaValueType::Integer => self
+                .as_text
+                .parse()
+                .map_err(|_| WoopsaError::cast(self.value_type, &self.as_text)),
+            other => Err(WoopsaError::wrong_type(other, WoopsaValueType::Integer)),
+        }
+    }
+
+    /// Typed access: real / time span (both stored as f64 seconds).
+    pub fn as_f64(&self) -> Result<f64, WoopsaError> {
+        match self.value_type {
+            WoopsaValueType::Real | WoopsaValueType::TimeSpan => self
+                .as_text
+                .parse()
+                .map_err(|_| WoopsaError::cast(self.value_type, &self.as_text)),
+            other => Err(WoopsaError::wrong_type(other, WoopsaValueType::Real)),
+        }
+    }
+
+    /// Typed access: date time.
+    pub fn as_datetime(&self) -> Result<DateTime<Utc>, WoopsaError> {
+        match self.value_type {
+            WoopsaValueType::DateTime => DateTime::parse_from_rfc3339(&self.as_text)
+                .map(|d| d.with_timezone(&Utc))
+                .map_err(|_| WoopsaError::cast(self.value_type, &self.as_text)),
+            other => Err(WoopsaError::wrong_type(other, WoopsaValueType::DateTime)),
+        }
+    }
+
+    /// Typed access: time span as [`std::time::Duration`].
+    pub fn as_duration(&self) -> Result<std::time::Duration, WoopsaError> {
+        let seconds = self.as_f64()?;
+        if seconds < 0.0 {
+            return Err(WoopsaError::invalid_operation(format!(
+                "Negative TimeSpan is not representable as std::time::Duration: {seconds}"
+            )));
+        }
+        Ok(std::time::Duration::from_secs_f64(seconds))
+    }
+
+    /// Parsed JSON for JsonData values.
+    #[cfg(any(feature = "server", feature = "client"))]
+    pub fn as_json(&self) -> Result<serde_json::Value, WoopsaError> {
+        match self.value_type {
+            WoopsaValueType::JsonData => serde_json::from_str(&self.as_text)
+                .map_err(|e| WoopsaError::invalid_operation(format!("Invalid JsonData: {e}"))),
+            other => Err(WoopsaError::wrong_type(other, WoopsaValueType::JsonData)),
+        }
+    }
+}
+
+impl From<bool> for WoopsaValue {
+    fn from(v: bool) -> Self {
+        WoopsaValue::new_unchecked(if v { "true" } else { "false" }, WoopsaValueType::Logical)
+    }
+}
+
+impl From<i64> for WoopsaValue {
+    fn from(v: i64) -> Self {
+        WoopsaValue::new_unchecked(v.to_string(), WoopsaValueType::Integer)
+    }
+}
+
+impl From<i32> for WoopsaValue {
+    fn from(v: i32) -> Self {
+        WoopsaValue::new_unchecked(v.to_string(), WoopsaValueType::Integer)
+    }
+}
+
+impl From<f64> for WoopsaValue {
+    fn from(v: f64) -> Self {
+        WoopsaValue::new_unchecked(v.to_string(), WoopsaValueType::Real)
+    }
+}
+
+impl From<&str> for WoopsaValue {
+    fn from(v: &str) -> Self {
+        WoopsaValue::new_unchecked(v, WoopsaValueType::Text)
+    }
+}
+
+impl From<String> for WoopsaValue {
+    fn from(v: String) -> Self {
+        WoopsaValue::new_unchecked(v, WoopsaValueType::Text)
+    }
+}
+
+impl From<DateTime<Utc>> for WoopsaValue {
+    fn from(v: DateTime<Utc>) -> Self {
+        WoopsaValue::new_unchecked(v.to_rfc3339(), WoopsaValueType::DateTime)
+    }
+}
+
+impl From<std::time::Duration> for WoopsaValue {
+    fn from(v: std::time::Duration) -> Self {
+        WoopsaValue::new_unchecked(v.as_secs_f64().to_string(), WoopsaValueType::TimeSpan)
+    }
+}
+
+impl fmt::Display for WoopsaValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.as_text)
+    }
+}
+
+/// ISO-8601 rendering used on the wire for time stamps (equal to the C# "o" round-trip format).
+#[must_use]
+pub fn timestamp_to_wire(timestamp: &DateTime<Utc>) -> String {
+    timestamp.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_value_matches_reference() {
+        let null = WoopsaValue::null();
+        assert_eq!(null.as_text(), "");
+        assert_eq!(null.value_type(), WoopsaValueType::Null);
+        assert!(null.timestamp().is_none());
+    }
+
+    #[test]
+    fn wire_names_match_reference() {
+        assert_eq!(WoopsaValueType::Real.as_str(), "Real");
+        assert_eq!(WoopsaValueType::WoopsaLink.as_str(), "WoopsaLink");
+        assert_eq!(
+            WoopsaValueType::from_wire_name("Logical").unwrap(),
+            WoopsaValueType::Logical
+        );
+        assert!(WoopsaValueType::from_wire_name("logical").is_err());
+    }
+
+    #[cfg(any(feature = "server", feature = "client"))]
+    #[test]
+    fn json_values_round_trip() {
+        assert_eq!(
+            WoopsaValue::from_json_value(serde_json::json!({"a": 1}))
+                .unwrap()
+                .value_type(),
+            WoopsaValueType::JsonData
+        );
+    }
+
+    #[test]
+    fn must_quote_matches_reference() {
+        // Raw on the wire:
+        assert!(!WoopsaValueType::Real.is_quoted_on_wire());
+        assert!(!WoopsaValueType::Integer.is_quoted_on_wire());
+        assert!(!WoopsaValueType::Logical.is_quoted_on_wire());
+        assert!(!WoopsaValueType::TimeSpan.is_quoted_on_wire());
+        assert!(!WoopsaValueType::JsonData.is_quoted_on_wire());
+        // Quoted on the wire:
+        assert!(WoopsaValueType::Text.is_quoted_on_wire());
+        assert!(WoopsaValueType::DateTime.is_quoted_on_wire());
+        assert!(WoopsaValueType::WoopsaLink.is_quoted_on_wire());
+        assert!(WoopsaValueType::ResourceUrl.is_quoted_on_wire());
+        assert!(WoopsaValueType::Null.is_quoted_on_wire());
+    }
+
+    #[test]
+    fn checked_ctor_validates() {
+        assert!(WoopsaValue::new_checked("123", WoopsaValueType::Integer).is_ok());
+        assert!(WoopsaValue::new_checked("12.5", WoopsaValueType::Real).is_ok());
+        assert!(WoopsaValue::new_checked("true", WoopsaValueType::Logical).is_ok());
+        assert!(WoopsaValue::new_checked("nope", WoopsaValueType::Integer).is_err());
+        assert!(WoopsaValue::new_checked("True", WoopsaValueType::Logical).is_err());
+        assert!(WoopsaValue::new_checked("1.5", WoopsaValueType::TimeSpan).is_ok());
+    }
+
+    #[test]
+    fn typed_accessors_round_trip() {
+        let v: WoopsaValue = 42i64.into();
+        assert_eq!(v.as_i64().unwrap(), 42);
+        let v: WoopsaValue = true.into();
+        assert!(v.as_logical().unwrap());
+        let v: WoopsaValue = 1.25.into();
+        assert_eq!(v.as_f64().unwrap(), 1.25);
+        let v: WoopsaValue = "Geneva".into();
+        assert_eq!(v.as_text(), "Geneva");
+        let v = WoopsaValue::from(std::time::Duration::from_millis(1500));
+        assert_eq!(
+            v.as_duration().unwrap(),
+            std::time::Duration::from_millis(1500)
+        );
+        let now = Utc::now();
+        let v = WoopsaValue::from(now);
+        assert_eq!(v.as_datetime().unwrap(), now);
+    }
+
+    #[test]
+    fn duration_negatives_rejected() {
+        let v = WoopsaValue::new_unchecked("-5", WoopsaValueType::TimeSpan);
+        assert!(v.as_duration().is_err());
+    }
+}

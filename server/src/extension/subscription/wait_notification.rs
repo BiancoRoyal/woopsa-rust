@@ -1,3 +1,0 @@
-struct WaitNotification;
-
-impl WaitNotification {}

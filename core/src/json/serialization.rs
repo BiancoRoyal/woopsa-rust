@@ -1,3 +1,0 @@
-trait WoopsaSerialization {}
-
-impl WoopsaSerialization {}
