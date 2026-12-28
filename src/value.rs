@@ -137,10 +137,11 @@ impl WoopsaValue {
                 .parse::<i64>()
                 .map(|_| ())
                 .map_err(|_| WoopsaError::cast(value_type, as_text)),
-            WoopsaValueType::Real | WoopsaValueType::TimeSpan => as_text
+            WoopsaValueType::Real => as_text
                 .parse::<f64>()
                 .map(|_| ())
                 .map_err(|_| WoopsaError::cast(value_type, as_text)),
+            WoopsaValueType::TimeSpan => parse_time_span(as_text).map(|_| ()),
             WoopsaValueType::Logical => match as_text {
                 "true" | "false" => Ok(()),
                 _ => Err(WoopsaError::cast(value_type, as_text)),
@@ -248,7 +249,8 @@ impl WoopsaValue {
                 "Negative TimeSpan is not representable as std::time::Duration: {seconds}"
             )));
         }
-        Ok(std::time::Duration::from_secs_f64(seconds))
+        std::time::Duration::try_from_secs_f64(seconds)
+            .map_err(|_| WoopsaError::cast(self.value_type, &self.as_text))
     }
 
     /// Parsed JSON for JsonData values.
@@ -259,6 +261,14 @@ impl WoopsaValue {
                 .map_err(|e| WoopsaError::invalid_operation(format!("Invalid JsonData: {e}"))),
             other => Err(WoopsaError::wrong_type(other, WoopsaValueType::JsonData)),
         }
+    }
+}
+
+/// Seconds of a time span; `inf`/`NaN` parse as f64 but are no time spans.
+fn parse_time_span(text: &str) -> Result<f64, WoopsaError> {
+    match text.parse::<f64>() {
+        Ok(seconds) if seconds.is_finite() => Ok(seconds),
+        _ => Err(WoopsaError::cast(WoopsaValueType::TimeSpan, text)),
     }
 }
 
@@ -405,6 +415,17 @@ mod tests {
     #[test]
     fn duration_negatives_rejected() {
         let v = WoopsaValue::new_unchecked("-5", WoopsaValueType::TimeSpan);
+        assert!(v.as_duration().is_err());
+    }
+
+    #[test]
+    fn time_span_rejects_what_a_duration_cannot_hold() {
+        for text in ["inf", "-inf", "NaN"] {
+            assert!(WoopsaValue::new_checked(text, WoopsaValueType::TimeSpan).is_err());
+            let v = WoopsaValue::new_unchecked(text, WoopsaValueType::TimeSpan);
+            assert!(v.as_duration().is_err());
+        }
+        let v = WoopsaValue::new_checked("1e300", WoopsaValueType::TimeSpan).unwrap();
         assert!(v.as_duration().is_err());
     }
 }

@@ -273,3 +273,31 @@ async fn subscription_lifecycle_over_http() {
     assert!(!batch.is_empty());
     assert_eq!(batch[0]["Value"]["Value"], 900);
 }
+
+/// The C# reference client posts `Value=…`, the JavaScript one `value=…`.
+#[tokio::test]
+async fn write_accepts_the_field_name_of_every_reference_client() {
+    let base = spawn_server().await;
+    for (field, sent) in [("value", 1), ("Value", 2)] {
+        let url = format!("{base}/write/WeatherStation/Altitude");
+        let (status, body) = http_post_form(&url, &[(field, &sent.to_string())]).await;
+        assert_eq!((status, &body["Value"]), (200, &json!(sent)), "{field}");
+        let (_, body) = http_get(&format!("{base}/read/WeatherStation/Altitude")).await;
+        assert_eq!(body["Value"], sent, "{field}");
+    }
+}
+
+/// The C# client dereferences the content type of every error response.
+#[tokio::test]
+async fn unroutable_requests_get_a_woopsa_error() {
+    let base = spawn_server().await;
+    for path in [
+        "nonsense/x",
+        "readWeatherStation",
+        "write/WeatherStation/Altitude",
+    ] {
+        let (status, body) = http_get(&format!("{base}/{path}")).await;
+        assert_eq!(status, 404, "{path}");
+        assert_eq!(body["Type"], "WoopsaNotFoundException", "{path}");
+    }
+}

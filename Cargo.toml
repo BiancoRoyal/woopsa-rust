@@ -1,6 +1,6 @@
 [package]
 name = "woopsa"
-version = "0.2.0"
+version = "0.2.1"
 authors = ["Klaus Landsdorf (biancode)"]
 edition = "2024"
 rust-version = "1.85"
@@ -55,4 +55,14 @@ required-features = ["server"]
 [[test]]
 name = "client_server_integration"
 path = "tests/client_server_integration.rs"
+required-features = ["server", "client"]
+
+[[test]]
+name = "subscription_robustness"
+path = "tests/subscription_robustness.rs"
+required-features = ["server"]
+
+[[test]]
+name = "data_flow"
+path = "tests/data_flow.rs"
 required-features = ["server", "client"]

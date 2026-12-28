@@ -127,3 +127,22 @@ async fn client_subscription_lifecycle() {
     assert!(!batch.is_empty());
     assert_eq!(batch[0]["Value"]["Value"], 999);
 }
+
+#[tokio::test]
+async fn client_recovers_from_lost_notifications() {
+    let base = spawn().await;
+    let client = WoopsaClient::new(&base).unwrap();
+    let mut channel = SubscriptionChannel::create(&client, 1).await.unwrap();
+    let interval = Duration::from_millis(10);
+    let path = "WeatherStation/Altitude";
+    channel.register(path, interval, interval).await.unwrap();
+    assert_eq!(channel.wait_notifications().await.unwrap().len(), 1);
+
+    // queue size 1: the additional initial values overflow it
+    for _ in 0..3 {
+        channel.register(path, interval, interval).await.unwrap();
+    }
+    let err = channel.wait_notifications().await.unwrap_err();
+    assert!(matches!(err, woopsa::WoopsaError::NotificationsLost(_)));
+    assert_eq!(channel.wait_notifications().await.unwrap().len(), 1);
+}
