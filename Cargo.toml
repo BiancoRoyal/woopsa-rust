@@ -15,7 +15,7 @@ readme = "README.md"
 
 [features]
 default = []
-server = ["dep:axum", "dep:tokio", "dep:serde_json", "dep:form_urlencoded"]
+server = ["dep:axum", "dep:hyper", "dep:tokio", "dep:serde_json", "dep:form_urlencoded"]
 client = ["dep:reqwest", "dep:tokio", "dep:serde_json", "dep:form_urlencoded"]
 
 [dependencies]
@@ -25,6 +25,7 @@ thiserror = "2"
 
 # server
 axum = { version = "0.8", optional = true }
+hyper = { version = "1", optional = true, features = ["http1"] }
 tokio = { version = "1", optional = true, features = ["rt", "rt-multi-thread", "time", "sync", "macros", "net"] }
 serde_json = { version = "1", optional = true, features = ["preserve_order"] }
 form_urlencoded = { version = "1", optional = true }
@@ -35,7 +36,7 @@ reqwest = { version = "0.12", optional = true, features = ["json"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-reqwest = "0.12"
+reqwest = { version = "0.12", features = ["json"] }
 
 [[example]]
 name = "weather_station"
@@ -70,4 +71,9 @@ required-features = ["server"]
 [[test]]
 name = "data_flow"
 path = "tests/data_flow.rs"
+required-features = ["server", "client"]
+
+[[test]]
+name = "spec_v1_2_1"
+path = "tests/conformance/spec_v1_2_1.rs"
 required-features = ["server", "client"]

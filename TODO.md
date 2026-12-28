@@ -32,7 +32,7 @@ Completed with v0.2.0 (single crate `woopsa`, branch `feature/woopsa-v0.2`):
 
 See [docs/ROADMAP-v1.2.x.md](docs/ROADMAP-v1.2.x.md) for the full plan.
 
-- [ ] v0.3: spec-conformance suite + CTT (compliance test tool) + interop
+- [x] v0.3: spec-conformance suite + CTT (compliance test tool) + interop
       harness against C#/JS reference servers; negative TimeSpan, JS interval
       defaults
 - [ ] v0.4: HTTP Basic Auth (C# `WWWAuthenticator` model), TLS, client

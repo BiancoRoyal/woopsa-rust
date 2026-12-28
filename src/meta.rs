@@ -1,4 +1,4 @@
-//! JSON serialization of WOOPSA responses, mirroring the C# reference byte-for-byte.
+//! JSON serialization of WOOPSA responses, following the specification and `WoopsaFormat.cs`.
 //!
 //! Emits: verb results (meta object names, property/method metadata), the
 //! value envelope `{"Value":…,"Type":"…"[,"TimeStamp":"…"]}` and the error
@@ -7,52 +7,47 @@
 use serde_json::{Value, json};
 
 use crate::node::WoopsaNode;
-use crate::value::{WoopsaValue, timestamp_to_wire};
+use crate::value::{WoopsaValue, WoopsaValueType, timestamp_to_wire};
 
-/// Meta result of one node. Follows the C# `MetadataObject`/`MetadataContainer`
-/// layouts: `Name`+`Items` always; `Properties`/`Methods` only when present.
+/// Meta result of one node (C# `MetadataObject` layout). All four fields are
+/// always present, as in the specification.
 fn meta_object(node: &dyn WoopsaNode) -> Value {
     let items: Vec<Value> = node.item_names().into_iter().map(Value::String).collect();
 
-    let mut result = json!({
+    let properties: Vec<Value> = node
+        .property_names()
+        .into_iter()
+        .filter_map(|name| node.property_meta(&name))
+        .map(|p| {
+            json!({
+                "Name": p.name,
+                "Type": p.value_type.as_str(),
+                "ReadOnly": p.read_only,
+            })
+        })
+        .collect();
+    let methods: Vec<Value> = node
+        .method_names()
+        .into_iter()
+        .filter_map(|name| node.method_meta(&name))
+        .map(|m| {
+            json!({
+                "Name": m.name,
+                "ReturnType": m.return_type.as_str(),
+                "ArgumentInfos": m.argument_infos.iter().map(|a| json!({
+                    "Name": a.name,
+                    "Type": a.value_type.as_str(),
+                })).collect::<Vec<Value>>(),
+            })
+        })
+        .collect();
+
+    json!({
         "Name": node.name(),
         "Items": items,
-    });
-
-    if !node.property_names().is_empty() {
-        let properties: Vec<Value> = node
-            .property_names()
-            .into_iter()
-            .filter_map(|name| node.property_meta(&name))
-            .map(|p| {
-                json!({
-                    "Name": p.name,
-                    "Type": p.value_type.as_str(),
-                    "ReadOnly": p.read_only,
-                })
-            })
-            .collect();
-        result["Properties"] = Value::Array(properties);
-    }
-    if !node.method_names().is_empty() {
-        let methods: Vec<Value> = node
-            .method_names()
-            .into_iter()
-            .filter_map(|name| node.method_meta(&name))
-            .map(|m| {
-                json!({
-                    "Name": m.name,
-                    "ReturnType": m.return_type.as_str(),
-                    "ArgumentInfos": m.argument_infos.iter().map(|a| json!({
-                        "Name": a.name,
-                        "Type": a.value_type.as_str(),
-                    })).collect::<Vec<Value>>(),
-                })
-            })
-            .collect();
-        result["Methods"] = Value::Array(methods);
-    }
-    result
+        "Properties": properties,
+        "Methods": methods,
+    })
 }
 
 /// `meta` verb result.
@@ -67,12 +62,17 @@ pub fn meta_result(node: &dyn WoopsaNode) -> Value {
 /// (ISO-8601) when the value carries one.
 #[must_use]
 pub fn value_result(value: &WoopsaValue) -> Value {
+    let text = value.as_text();
     let wire_value = if value.value_type().is_quoted_on_wire() {
-        Value::String(value.as_text().to_string())
+        Value::String(text.to_string())
+    } else if value.value_type() == WoopsaValueType::Null {
+        Value::Null
     } else {
-        // Raw JSON: number/bool/json — re-parse the text so formatting matches
-        serde_json::from_str(value.as_text())
-            .unwrap_or_else(|_| Value::String(value.as_text().to_string()))
+        // Raw JSON: re-parse the text so formatting matches
+        serde_json::from_str(text)
+            .ok()
+            .or_else(|| number_from_lenient_text(value))
+            .unwrap_or_else(|| Value::String(text.to_string()))
     };
 
     let mut result = json!({
@@ -85,11 +85,23 @@ pub fn value_result(value: &WoopsaValue) -> Value {
     result
 }
 
+/// Numbers Rust parses but JSON does not know, such as `+5`, `.5` or `2.`.
+fn number_from_lenient_text(value: &WoopsaValue) -> Option<Value> {
+    match value.value_type() {
+        WoopsaValueType::Integer => value.as_i64().ok().map(Value::from),
+        WoopsaValueType::Real | WoopsaValueType::TimeSpan => value
+            .as_f64()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::WoopsaObject;
-    use crate::value::WoopsaValueType;
     use std::sync::Arc;
 
     fn station() -> WoopsaObject {
@@ -115,8 +127,7 @@ mod tests {
                 {"Name": "City", "Type": "Text", "ReadOnly": true},
             ])
         );
-        // object without methods omits the key (C# MetadataContainer path)
-        assert!(meta.get("Methods").is_none());
+        assert_eq!(meta["Methods"], serde_json::json!([]));
     }
 
     #[test]
@@ -144,7 +155,7 @@ mod tests {
         let v = WoopsaValue::null();
         assert_eq!(
             value_result(&v).to_string(),
-            r#"{"Value":"","Type":"Null"}"#
+            r#"{"Value":null,"Type":"Null"}"#
         );
         let v = WoopsaValue::from(std::time::Duration::from_millis(1500));
         assert_eq!(

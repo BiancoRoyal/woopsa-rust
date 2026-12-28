@@ -26,7 +26,10 @@ stay interoperable with all references.
 | Behaviour | Rust | C# | JS |
 |---|---|---|---|
 | Value envelope `{"Value":…,"Type":…[,"TimeStamp":…}` | ✅ | ✅ | ✅ |
-| Null serializes as `""` (empty text) | ✅ | ✅ | ✅ |
+| Null serializes as JSON `null` | ✅ (client also accepts `""`) | ◑ sends `""`, accepts `null` | not checked |
+| `meta` always lists `Items`, `Properties`, `Methods` | ✅ | ✅ | not checked |
+| Error description in the HTTP status text | ✅ (ASCII, ≤ 200 characters) | ✅ | ✅ |
+| Date without time or seconds (ECMAScript 5.1) | ✅ | not checked | not checked |
 | Number formatting | serde_json emits `25.0` for whole f64 | emits `25` | emits `25` |
 | TimeStamp fractional digits | 6 (micros) | 7 (ticks) | variable |
 | DateTime round-trip | ✅ both sides parse each other | ✅ | ✅ |
@@ -44,6 +47,7 @@ compare numerically (see `examples/interop_check.rs`).
 |---|---|---|---|
 | Batched verbs with embedded results | ✅ | ✅ | ✅ |
 | Embedded per-request error objects (HTTP stays 200) | ✅ | ✅ | ✅ |
+| Void method → `"Result": null` | ✅ | ✅ | not checked |
 | Echo of request `Id` | ✅ | ✅ | ❌ missing (result objects carry only `Result`) |
 
 The CTT accepts a missing `Id` echo as a documented JS-reference deviation —
@@ -62,6 +66,7 @@ echoes it.
 | Unacknowledged notifications are delivered again | ✅ | ✅ | ✅ (by source; not observable, see stall below) |
 | `PublishInterval` spaces notifications | ✅ | ✅ | ✅ (by source) |
 | Non-finite interval (`NaN`, `inf`) | ✅ 400 `WoopsaInvalidOperationException` | ◑ 500 | ✅ 400 |
+| `PropertyLink` to another server | ✅ 400, not supported | not checked | rejected |
 | Channel idle sweeping (lifetime) | ✅ 20 min (configurable) | ✅ 20 min | ✅ interval cleanup |
 | `WaitNotification` answers after ≤ 5 s when idle | ✅ | ✅ | ❌ **long-poll held open** (observed >20 s despite the 5 s timeout in source) |
 
@@ -84,6 +89,13 @@ not FAIL.
 | Rust `woopsa` server (weather_station example) | **18/18 PASS** |
 | C# reference `WoopsaDemoServer` (net10.0) | **17 PASS** + 1 documented deviation (malformed-write class) |
 | JS reference `simple-server.js` (node v24) | **14 PASS** (one with missing id echo) + 3 SKIP caused by the wait-poll stall |
+
+`tests/conformance/spec_v1_2_1.rs` holds one module per chapter of the
+specification; each test quotes the clause it proves.
+
+Known limits: a `PropertyLink` with a server part is rejected even if it names
+this server, because the server does not know its own public URL; the server
+answers under any one-segment route prefix, not only `/woopsa`.
 
 CI runs the CTT against the Rust server (Linux job).
 `tests/data_flow.rs` proves that payloads arrive unchanged in both directions,

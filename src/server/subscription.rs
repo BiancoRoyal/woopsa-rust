@@ -329,6 +329,12 @@ impl SubscriptionService {
         }
 
         let link = WoopsaLink::parse(property_link)?;
+        // Ignoring the server part would deliver the values of another property.
+        if link.server_url.is_some() {
+            return Err(WoopsaError::invalid_operation(format!(
+                "Cannot subscribe to a property of another server: {property_link}"
+            )));
+        }
         let (node, property) = (self.resolver)(&link.path).ok_or_else(|| {
             WoopsaError::not_found(format!("Woopsa element not found : {property_link}"))
         })?;

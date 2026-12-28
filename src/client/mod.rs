@@ -48,6 +48,18 @@ impl WoopsaClient {
         self
     }
 
+    /// `{base}/{verb}/{path}`; names are percent-encoded, so `path` must not be.
+    fn url(&self, verb: &str, path: &str) -> Result<String, WoopsaError> {
+        let invalid = || WoopsaError::other(format!("Invalid server URL: {}", self.base));
+        let mut url = reqwest::Url::parse(&self.base).map_err(|_| invalid())?;
+        url.path_segments_mut()
+            .map_err(|()| invalid())?
+            .pop_if_empty()
+            .push(verb)
+            .extend(crate::path::path_segments(path));
+        Ok(url.into())
+    }
+
     fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
         let builder = self.http.request(method, url);
         match self.request_timeout {
@@ -61,15 +73,10 @@ impl WoopsaClient {
         // Reference servers differ on the root meta URL: the C# server serves
         // `/meta` (and `/meta/`), the JavaScript reference only `/meta/`.
         // Try the canonical URL first, fall back to the trailing-slash variant.
-        let trimmed = path.trim_matches('/');
-        let url = if trimmed.is_empty() {
-            format!("{}/meta", self.base)
-        } else {
-            format!("{}/meta/{trimmed}", self.base)
-        };
-        match self.get_json(&url).await {
+        let is_root = path.trim_matches('/').is_empty();
+        match self.get_json(&self.url("meta", path)?).await {
             Ok(json) => Ok(json),
-            Err(WoopsaError::Other(_)) if trimmed.is_empty() => {
+            Err(WoopsaError::Other(_)) if is_root => {
                 self.get_json(&format!("{}/meta/", self.base)).await
             }
             Err(e) => Err(e),
@@ -83,13 +90,13 @@ impl WoopsaClient {
     }
 
     async fn read_raw(&self, path: &str) -> Result<Value, WoopsaError> {
-        let url = format!("{}/read/{}", self.base, path.trim_start_matches('/'));
+        let url = self.url("read", path)?;
         self.get_json(&url).await
     }
 
     /// `POST {base}/write/{path}` — write, returns the applied value.
     pub async fn write(&self, path: &str, value: &WoopsaValue) -> Result<WoopsaValue, WoopsaError> {
-        let url = format!("{}/write/{}", self.base, path.trim_start_matches('/'));
+        let url = self.url("write", path)?;
         let form = [("value", value.as_text())];
         let response = self
             .request(reqwest::Method::POST, &url)
@@ -107,7 +114,7 @@ impl WoopsaClient {
         path: &str,
         arguments: &HashMap<String, WoopsaValue>,
     ) -> Result<WoopsaValue, WoopsaError> {
-        let url = format!("{}/invoke/{}", self.base, path.trim_start_matches('/'));
+        let url = self.url("invoke", path)?;
         let form: Vec<(String, String)> = arguments
             .iter()
             .map(|(k, v)| (k.clone(), v.as_text().to_string()))
@@ -157,6 +164,10 @@ impl WoopsaClient {
             .text()
             .await
             .map_err(|e| WoopsaError::other(format!("Cannot read response body: {e}")))?;
+        // Void methods return no data; some servers send an empty body for that.
+        if status.is_success() && text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
         let json: Value = serde_json::from_str(&text)
             .map_err(|e| WoopsaError::other(format!("Invalid JSON response: {e}")))?;
         if !status.is_success() {

@@ -9,12 +9,15 @@ pub mod resolver;
 pub mod routes;
 pub mod subscription;
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 
-use crate::node::WoopsaNode;
+use crate::error::WoopsaError;
+use crate::node::{MethodMeta, PropertyMeta, WoopsaNode};
 use crate::object::WoopsaObject;
+use crate::value::WoopsaValue;
 
 pub use resolver::{Resolved, resolve};
 pub use routes::WoopsaServerState;
@@ -37,59 +40,102 @@ pub fn make_resolver(root: &Arc<dyn WoopsaNode>) -> subscription::PropertyResolv
     })
 }
 
+/// The user's root plus the native extensions, which win on equal names.
+struct PublishedRoot {
+    user: Arc<dyn WoopsaNode>,
+    /// Holds items and methods only.
+    extensions: WoopsaObject,
+}
+
+fn merged(mut names: Vec<String>, extensions: Vec<String>) -> Vec<String> {
+    names.retain(|name| !extensions.contains(name));
+    names.extend(extensions);
+    names
+}
+
+impl WoopsaNode for PublishedRoot {
+    fn name(&self) -> &str {
+        self.user.name()
+    }
+
+    fn item_names(&self) -> Vec<String> {
+        merged(self.user.item_names(), self.extensions.item_names())
+    }
+
+    fn item(&self, name: &str) -> Option<Arc<dyn WoopsaNode>> {
+        self.extensions.item(name).or_else(|| self.user.item(name))
+    }
+
+    fn property_names(&self) -> Vec<String> {
+        self.user.property_names()
+    }
+
+    fn read_property(&self, name: &str) -> Result<WoopsaValue, WoopsaError> {
+        self.user.read_property(name)
+    }
+
+    fn property_meta(&self, name: &str) -> Option<PropertyMeta> {
+        self.user.property_meta(name)
+    }
+
+    fn write_property(&self, name: &str, value: WoopsaValue) -> Result<WoopsaValue, WoopsaError> {
+        self.user.write_property(name, value)
+    }
+
+    fn method_names(&self) -> Vec<String> {
+        merged(self.user.method_names(), self.extensions.method_names())
+    }
+
+    fn method_meta(&self, name: &str) -> Option<MethodMeta> {
+        self.extensions
+            .method_meta(name)
+            .or_else(|| self.user.method_meta(name))
+    }
+
+    fn invoke_method(
+        &self,
+        name: &str,
+        arguments: &HashMap<String, WoopsaValue>,
+    ) -> Result<WoopsaValue, WoopsaError> {
+        if self.extensions.method_meta(name).is_some() {
+            self.extensions.invoke_method(name, arguments)
+        } else {
+            self.user.invoke_method(name, arguments)
+        }
+    }
+}
+
 /// Build server state and router around a user root object.
 ///
-/// Composition order (mirrors the C# server constructor):
-/// 1. user items land in the root;
-/// 2. the SubscriptionService object is added — its property resolver only ever
-///    needs the **user** tree (subscriptions watch user properties; the service
-///    itself exposes methods only), so it snapshots the user-only root;
-/// 3. the `MultiRequest` method is attached, resolving lazily against the
-///    finalized root through a [`OnceLock`] (the root references itself);
-/// 4. the four verb routes are wired.
+/// The published root shows the members of `user_root` plus the extensions:
+/// the SubscriptionService object (subscriptions watch the user tree) and the
+/// `MultiRequest` method, which resolves lazily against the published root
+/// through a [`OnceLock`] because the root contains the method itself.
 pub fn build_router(
     user_root: WoopsaObject,
     subscription_config: SubscriptionConfig,
     with_subscription: bool,
     with_multi_request: bool,
 ) -> (Arc<WoopsaServerState>, Router) {
-    // 1. user items into a fresh root
-    let mut root = WoopsaObject::root();
-    for name in user_root.item_names() {
-        if let Some(item) = user_root.item(&name) {
-            root.add_item(item);
-        }
+    let user_tree: Arc<dyn WoopsaNode> = Arc::new(user_root);
+    let mut extensions = WoopsaObject::root();
+
+    let (engine, engine_object) =
+        subscription::build(make_resolver(&user_tree), subscription_config);
+    if with_subscription {
+        extensions.add_item(Arc::new(engine_object));
     }
 
-    // 2. subscription engine + object; resolver sees the user-only tree
-    let (engine, engine_object) = if with_subscription {
-        let user_tree: Arc<dyn WoopsaNode> = Arc::new(user_root);
-        let (svc, obj) = subscription::build(make_resolver(&user_tree), subscription_config);
-        (Some(svc), Some(obj))
-    } else {
-        (None, None)
-    };
-    if let Some(obj) = engine_object {
-        root.add_item(Arc::new(obj));
-    }
-
-    // 3. MultiRequest method with a lazy reference to the finalized root.
-    //    The OnceLock is shared through an Arc so both the handler and this
-    //    function keep access (the lock publishes the root once composed).
-    let finalized_root: Arc<OnceLock<Arc<dyn WoopsaNode>>> = Arc::new(OnceLock::new());
+    let published_root: Arc<OnceLock<Arc<dyn WoopsaNode>>> = Arc::new(OnceLock::new());
     if with_multi_request {
-        multirequest::attach(&mut root, Arc::clone(&finalized_root));
+        multirequest::attach(&mut extensions, Arc::clone(&published_root));
     }
 
-    // 4. finalize: Arc the tree, publish it for MultiRequest, build the router
-    let root_arc: Arc<dyn WoopsaNode> = Arc::new(root);
-    let _ = finalized_root.set(Arc::clone(&root_arc));
-
-    let engine = engine.unwrap_or_else(|| {
-        let (svc, _obj) =
-            subscription::build(make_resolver(&root_arc), SubscriptionConfig::default());
-        svc
+    let root_arc: Arc<dyn WoopsaNode> = Arc::new(PublishedRoot {
+        user: user_tree,
+        extensions,
     });
+    let _ = published_root.set(Arc::clone(&root_arc));
 
     let state = Arc::new(WoopsaServerState {
         root: root_arc,
