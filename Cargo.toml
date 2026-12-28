@@ -42,6 +42,11 @@ name = "weather_station"
 path = "examples/weather_station.rs"
 required-features = ["server"]
 
+[[example]]
+name = "interop_check"
+path = "examples/interop_check.rs"
+required-features = ["server", "client"]
+
 [[test]]
 name = "server_integration"
 path = "tests/server_integration.rs"
