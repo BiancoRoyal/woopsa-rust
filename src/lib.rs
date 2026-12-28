@@ -39,6 +39,49 @@
 //! root.add_item(Arc::new(device));
 //! # }
 //! ```
+//!
+//! ## Serving and connecting
+//!
+//! ```no_run
+//! # #[cfg(feature = "server")]
+//! # async fn serve_example() -> Result<(), Box<dyn std::error::Error>> {
+//! use std::sync::{Arc, Mutex};
+//! use woopsa::object::WoopsaObject;
+//! use woopsa::value::{WoopsaValue, WoopsaValueType};
+//! use woopsa::server::{build_router, SubscriptionConfig};
+//!
+//! let counter = Arc::new(Mutex::new(0i64));
+//! let reader = Arc::clone(&counter);
+//! let writer = Arc::clone(&counter);
+//!
+//! let mut root = WoopsaObject::root();
+//! let mut device = WoopsaObject::new("MyDevice");
+//! device.add_property(
+//!     "Count",
+//!     WoopsaValueType::Integer,
+//!     Box::new(move || (*reader.lock().unwrap()).into()),
+//!     Box::new(move |v| { *writer.lock().unwrap() = v.as_i64()?; Ok(v) }),
+//! );
+//! root.add_item(Arc::new(device));
+//!
+//! let (state, router) = build_router(root, SubscriptionConfig::default(), true, true);
+//! let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+//! axum::serve(listener, router).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ```no_run
+//! # #[cfg(feature = "client")]
+//! # async fn client_example() -> Result<(), woopsa::WoopsaError> {
+//! use woopsa::client::WoopsaClient;
+//!
+//! let client = WoopsaClient::new("http://localhost:8081/woopsa")?;
+//! let temperature = client.read("WeatherStation/Temperature").await?;
+//! println!("{}", temperature.as_text());
+//! # Ok(())
+//! # }
+//! ```
 
 pub mod error;
 pub mod link;

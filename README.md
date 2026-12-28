@@ -117,8 +117,22 @@ regression tests assert the exact JSON layout of the reference.
 
 ## Roadmap
 
-- 0.3: `woopsa-derive` macro (expose structs at compile time), blocking client,
-  CTT (compliance test tooling), optional TLS/basic-auth layer
+The version line targets **spec conformance**: a `woopsa` release `1.2.x`
+implements WOOPSA specification v1.2.x completely (every normative clause,
+including both native extensions, authenticated and unauthenticated operation).
+
+- **v0.3** — conformance completion: spec-section test suite, CTT
+  (compliance test tool), interop harness against the C#/JS reference servers,
+  interop fixes (negative TimeSpan, JS default intervals)
+- **v0.4** — HTTP Basic Auth + TLS + client resilience (timeouts, reconnect)
+- **v0.5** — ergonomics: `woopsa-derive` proc-macro (compile-time struct
+  exposure), blocking client, subscribe-callback API
+- **v1.0** — production hardening: soak tests, tracing, benchmarks, stable API
+- **v1.2.0/v1.2.1** — full spec-parity release with a formal compatibility
+  matrix (`docs/COMPATIBILITY.md`); afterwards maintenance mode
+
+See [docs/ROADMAP-v1.2.x.md](docs/ROADMAP-v1.2.x.md) for the complete plan
+with acceptance criteria per milestone.
 
 ## Contributing
 
