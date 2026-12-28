@@ -22,6 +22,9 @@ pub struct WoopsaClient {
     /// (server-side long-polling governs). The CTT and other strict users
     /// set this to guard against servers that never answer.
     request_timeout: Option<std::time::Duration>,
+    /// Basic-auth credentials: pre-encoded `Basic <base64(user:pass)>`, sent
+    /// with every request like the C# client's `NetworkCredential`.
+    authorization: Option<String>,
 }
 
 impl WoopsaClient {
@@ -36,7 +39,24 @@ impl WoopsaClient {
             http,
             base,
             request_timeout: None,
+            authorization: None,
         })
+    }
+
+    /// Attach HTTP Basic credentials (sent with every request).
+    /// Mirrors `WoopsaClient.Username`/`.Password` of the C# reference.
+    pub fn with_credentials(
+        mut self,
+        username: impl AsRef<str>,
+        password: impl AsRef<str>,
+    ) -> Result<Self, WoopsaError> {
+        use base64::Engine as _;
+        let raw = format!("{}:{}", username.as_ref(), password.as_ref());
+        self.authorization = Some(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        ));
+        Ok(self)
     }
 
     /// Bound every request to `timeout`. Strongly recommended against
@@ -48,8 +68,21 @@ impl WoopsaClient {
         self
     }
 
+    /// Replace the underlying HTTP transport. Intended for tests and tools
+    /// that need a custom TLS configuration (e.g. trusting a self-signed
+    /// certificate); ordinary callers never need this.
+    #[must_use]
+    pub fn replace_http(mut self, http: reqwest::Client) -> Self {
+        self.http = http;
+        self
+    }
+
     fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
         let builder = self.http.request(method, url);
+        let builder = match &self.authorization {
+            Some(header) => builder.header(reqwest::header::AUTHORIZATION, header),
+            None => builder,
+        };
         match self.request_timeout {
             Some(t) => builder.timeout(t),
             None => builder,

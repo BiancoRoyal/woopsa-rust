@@ -50,7 +50,80 @@ root.add_item(Arc::new(device));
 |----------|---------|-------------------------------------|
 | `server` | off     | axum-based WOOPSA server, subscriptions, multi-request |
 | `client` | off     | reqwest-based async client          |
+| `tls`    | off     | HTTPS serving (rustls), self-signed certificate helper — implies `server` |
 | —        | ✓       | protocol core: types, values, paths, links, JSON envelopes |
+
+## Security: HTTP Basic Auth & TLS
+
+Wire-level security follows the C# reference model:
+
+**Server-side authentication** — reject requests with `401 Unauthorized` and a
+`WWW-Authenticate: Basic realm="…"` challenge:
+
+```rust,no_run
+# #[cfg(feature = "server")] {
+use woopsa::object::WoopsaObject;
+use woopsa::server::{build_router_with_auth, AuthConfig, SubscriptionConfig};
+
+let root = WoopsaObject::root();
+// … build your tree …
+let (state, router) = build_router_with_auth(
+    root,
+    SubscriptionConfig::default(),
+    true,
+    true,
+    Some(AuthConfig::credentials("user", "password")),
+);
+# }
+```
+
+**HTTPS** (feature `tls`) — serve the same router over TLS, either with your
+own PEM key/certificate pair or a generated self-signed one for internal and
+test deployments:
+
+```rust,no_run
+# #[cfg(feature = "server")] {
+# async fn go() -> Result<(), Box<dyn std::error::Error>> {
+use woopsa::object::WoopsaObject;
+use woopsa::server::{generate_self_signed_cert, serve_tls, AuthConfig};
+
+let root = WoopsaObject::root();
+// … build your tree …
+let (key, cert) = generate_self_signed_cert("localhost")?;
+serve_tls(
+    root,
+    "127.0.0.1:8443".parse()?,
+    &key,
+    &cert,
+    Some(AuthConfig::credentials("user", "password")),
+).await?;
+# Ok(())
+# } }
+```
+
+**Client-side credentials** — like `WoopsaClient.Username/.Password` in the
+C# reference:
+
+```rust,no_run
+# #[cfg(feature = "client")] {
+# async fn go() -> Result<(), woopsa::WoopsaError> {
+use woopsa::client::WoopsaClient;
+
+let client = WoopsaClient::new("https://localhost:8443/woopsa")?
+    .with_credentials("user", "password")?;
+let value = client.read("WeatherStation/Temperature").await?;
+# let _ = value;
+# Ok(())
+# } }
+```
+
+A complete example combining both — TLS with an on-the-fly self-signed
+certificate plus Basic Auth — ships as
+`cargo run --example tls_weather_station --features server,tls`.
+
+For production, terminate TLS with a real certificate (Let's Encrypt, or a
+reverse proxy) and keep authentication enabled; see
+[`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for how the references compare.
 
 ## Quickstart (server)
 
@@ -136,9 +209,11 @@ with acceptance criteria per milestone.
 
 ## Contributing
 
-Pull requests welcome — run `cargo fmt`, `cargo clippy --all-features
---all-targets -- -D warnings` and `cargo test --all-features` before
-submitting.
+See [CONTRIBUTING.md](CONTRIBUTING.md) — in short: branch from `develop`,
+Conventional Commits, and `cargo fmt`, `cargo clippy --all-features
+--all-targets -- -D warnings`, `cargo test --all-features` green before you
+push. Protocol changes should be reflected in `woopsa-ctt` and
+[`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
 
 ## Authors
 

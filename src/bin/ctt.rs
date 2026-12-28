@@ -162,15 +162,45 @@ async fn main() {
     println!("woopsa-ctt — WOOPSA v1.2.1 compliance test tool");
     println!("Target: {url}");
 
+    // Optional HTTP Basic credentials from the environment (WOOPSA_USER /
+    // WOOPSA_PASS) so the CTT can exercise authenticated servers; without
+    // them it runs unauthenticated. WOOPSA_INSECURE_TLS=1 relaxes certificate
+    // verification for self-signed/test deployments (off by default).
+    let insecure_tls = std::env::var("WOOPSA_INSECURE_TLS").is_ok_and(|v| v == "1");
+    let basic_user = std::env::var("WOOPSA_USER").ok();
+    let basic_pass = std::env::var("WOOPSA_PASS").unwrap_or_default();
+
     // Guard every request: some servers (e.g. the idle JS reference) hold
     // WaitNotification long-polls indefinitely; the CTT must stay in control.
-    let client = match WoopsaClient::new(&url) {
+    let mut client = match WoopsaClient::new(&url) {
         Ok(c) => c.with_request_timeout(Duration::from_secs(10)),
         Err(e) => {
             eprintln!("cannot build client: {e}");
             std::process::exit(2);
         }
     };
+    if let Some(user) = &basic_user {
+        println!(
+            "Auth: HTTP Basic (user '{user}'{}",
+            if insecure_tls { ", insecure TLS" } else { "" }
+        );
+        client = match client.with_credentials(user, &basic_pass) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("cannot set credentials: {e}");
+                std::process::exit(2);
+            }
+        };
+    } else {
+        println!("Auth: none");
+    }
+    if insecure_tls {
+        let http = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .expect("reqwest builder");
+        client = client.replace_http(http);
+    }
 
     let mut ctt = Ctt {
         passed: 0,
@@ -179,6 +209,43 @@ async fn main() {
 
     // -- 1. Reachability & root meta --------------------------------------
     println!("\n== 1. Reachability & root meta ==");
+
+    // 1a. Authentication behaviour (only when credentials are configured):
+    // a conforming protected server must reject anonymous access with 401
+    // and answer the credentialed client normally.
+    if let Some(user) = &basic_user {
+        let anonymous = match WoopsaClient::new(&url) {
+            Ok(mut c) => {
+                c = c.with_request_timeout(Duration::from_secs(10));
+                if insecure_tls {
+                    let http = reqwest::Client::builder()
+                        .danger_accept_invalid_certs(true)
+                        .build()
+                        .expect("reqwest builder");
+                    c = c.replace_http(http);
+                }
+                Some(c)
+            }
+            Err(_) => None,
+        };
+        if let Some(anonymous) = anonymous {
+            match anonymous.meta("").await {
+                Err(e) if e.to_string().contains("Unauthorized") => {
+                    ctt.pass("anonymous request rejected with 401");
+                }
+                Err(e) => ctt.fail(
+                    "anonymous request rejected with 401",
+                    format!("other error: {e}"),
+                ),
+                Ok(_) => ctt.skip(
+                    "anonymous request rejected with 401",
+                    "server serves openly",
+                ),
+            }
+        }
+        let _ = user;
+    }
+
     let root = match client.meta("").await {
         Ok(m) => m,
         Err(e) => {

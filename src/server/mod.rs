@@ -3,7 +3,10 @@
 //! Publishes a root [`crate::node::WoopsaNode`] under `/{prefix}{verb}/…` with
 //! the four standard verbs, plus the MultiRequest root method and the
 //! SubscriptionService object — matching the C# `WoopsaServer` route model.
+//! Optional HTTP Basic authentication (feature-independent, see [`auth`]) and
+//! TLS serving (feature `tls`).
 
+pub mod auth;
 pub mod multirequest;
 pub mod resolver;
 pub mod routes;
@@ -16,6 +19,7 @@ use axum::Router;
 use crate::node::WoopsaNode;
 use crate::object::WoopsaObject;
 
+pub use auth::AuthConfig;
 pub use resolver::{Resolved, resolve};
 pub use routes::WoopsaServerState;
 pub use subscription::{
@@ -52,6 +56,23 @@ pub fn build_router(
     subscription_config: SubscriptionConfig,
     with_subscription: bool,
     with_multi_request: bool,
+) -> (Arc<WoopsaServerState>, Router) {
+    build_router_with_auth(
+        user_root,
+        subscription_config,
+        with_subscription,
+        with_multi_request,
+        None,
+    )
+}
+
+/// [`build_router`] plus optional HTTP Basic auth (see [`auth`]).
+pub fn build_router_with_auth(
+    user_root: WoopsaObject,
+    subscription_config: SubscriptionConfig,
+    with_subscription: bool,
+    with_multi_request: bool,
+    auth: Option<AuthConfig>,
 ) -> (Arc<WoopsaServerState>, Router) {
     // 1. user items into a fresh root
     let mut root = WoopsaObject::root();
@@ -96,6 +117,17 @@ pub fn build_router(
         subscription: engine,
     });
     let router = routes::router(Arc::clone(&state));
+
+    // Optional Basic-auth layer wraps everything, like the C# authenticator
+    // being attached to every route. Layers run outside-in: the middleware
+    // (added last = outermost) must find the AuthConfig extension already in
+    // the request, hence the Extension layer is registered first (inner).
+    let router = match auth {
+        Some(config) => router
+            .layer(axum::middleware::from_fn(auth::basic_auth_middleware))
+            .layer(axum::Extension(config)),
+        None => router,
+    };
     (state, router)
 }
 
@@ -108,4 +140,77 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+/// TLS serving (feature `tls`): serve over HTTPS with the given PEM key/cert.
+#[cfg(feature = "tls")]
+pub async fn serve_tls(
+    user_root: WoopsaObject,
+    addr: std::net::SocketAddr,
+    private_key_pem: &[u8],
+    certificate_pem: &[u8],
+    auth: Option<AuthConfig>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // rustls needs exactly one process-level CryptoProvider. Other crates in
+    // the dependency graph (e.g. reqwest with native TLS features) may pull a
+    // second provider, making the automatic choice ambiguous — install the
+    // `ring` provider explicitly, once per process.
+    install_tls_provider_once();
+
+    let (_state, router) =
+        build_router_with_auth(user_root, SubscriptionConfig::default(), true, true, auth);
+
+    let key: Vec<u8> = {
+        let mut reader = std::io::BufReader::new(private_key_pem);
+        rustls_pemfile::private_key(&mut reader)?
+            .ok_or("no private key found in PEM")?
+            .secret_der()
+            .to_vec()
+    };
+    let certs: Vec<Vec<u8>> = {
+        let mut reader = std::io::BufReader::new(certificate_pem);
+        rustls_pemfile::certs(&mut reader)
+            .map(|c| c.map(|cert| cert.to_vec()))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let rustls_config = axum_server::tls_rustls::RustlsConfig::from_der(certs, key)
+        .await
+        .map_err(|e| format!("TLS config: {e}"))?;
+
+    let handle = axum_server::Handle::new();
+    axum_server::bind_rustls(addr, rustls_config)
+        .handle(handle)
+        .serve(router.into_make_service())
+        .await?;
+    Ok(())
+}
+
+/// Generate a self-signed certificate (feature `tls`) — key first, then cert.
+/// Returns `(private_key_pem, certificate_pem)`; for throwaway deployments and
+/// tests, not for production identity.
+#[cfg(feature = "tls")]
+pub fn generate_self_signed_cert(
+    common_name: &str,
+) -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
+    install_tls_provider_once();
+    let cert = rcgen::generate_simple_self_signed(vec![common_name.to_string()])?;
+    let key = cert.key_pair.serialize_pem().as_bytes().to_vec();
+    let certificate = cert.cert.pem().as_bytes().to_vec();
+    Ok((key, certificate))
+}
+
+/// Install the rustls CryptoProvider exactly once per process (idempotent).
+/// We use `aws-lc-rs` (rustls' recommended provider): the `ring` provider is
+/// deprecated for lacking post-quantum algorithm support, and pulling an
+/// explicit default also disambiguates the process-wide choice when other
+/// crates (reqwest & co.) register their own providers.
+#[cfg(feature = "tls")]
+fn install_tls_provider_once() {
+    use std::sync::Once;
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let _ = provider.install_default();
+    });
 }

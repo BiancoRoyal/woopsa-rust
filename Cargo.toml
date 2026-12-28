@@ -15,8 +15,9 @@ readme = "README.md"
 
 [features]
 default = []
-server = ["dep:axum", "dep:tokio", "dep:serde_json", "dep:form_urlencoded"]
-client = ["dep:reqwest", "dep:tokio", "dep:serde_json", "dep:form_urlencoded"]
+server = ["dep:axum", "dep:tokio", "dep:serde_json", "dep:form_urlencoded", "dep:base64"]
+client = ["dep:reqwest", "dep:tokio", "dep:serde_json", "dep:form_urlencoded", "dep:base64"]
+tls = ["server", "dep:rustls", "dep:tokio-rustls", "dep:axum-server", "dep:rustls-pemfile", "dep:rcgen"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -28,6 +29,14 @@ axum = { version = "0.8", optional = true }
 tokio = { version = "1", optional = true, features = ["rt", "rt-multi-thread", "time", "sync", "macros", "net"] }
 serde_json = { version = "1", optional = true, features = ["preserve_order"] }
 form_urlencoded = { version = "1", optional = true }
+base64 = { version = "0.22", optional = true }
+
+# tls (server-side https)
+rustls = { version = "0.23", optional = true, default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["aws-lc-rs", "tls12"] }
+axum-server = { version = "0.7", optional = true, features = ["tls-rustls"] }
+rustls-pemfile = { version = "2", optional = true }
+rcgen = { version = "0.13", optional = true }
 
 # client
 reqwest = { version = "0.12", optional = true, features = ["json"] }
@@ -47,6 +56,11 @@ name = "interop_check"
 path = "examples/interop_check.rs"
 required-features = ["server", "client"]
 
+[[example]]
+name = "tls_weather_station"
+path = "examples/tls_weather_station.rs"
+required-features = ["server", "tls"]
+
 [[bin]]
 name = "woopsa-ctt"
 path = "src/bin/ctt.rs"
@@ -61,3 +75,8 @@ required-features = ["server"]
 name = "client_server_integration"
 path = "tests/client_server_integration.rs"
 required-features = ["server", "client"]
+
+[[test]]
+name = "tls_auth_integration"
+path = "tests/tls_auth_integration.rs"
+required-features = ["server", "client", "tls"]
