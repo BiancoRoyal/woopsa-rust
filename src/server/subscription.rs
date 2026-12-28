@@ -10,11 +10,17 @@
 //! `MonitorInterval == 0` means *last-published-value-only* (a new value replaces
 //! pending ones; sampling then happens at `PublishInterval`).
 //! `PublishInterval == 0` with non-zero `MonitorInterval` is rejected.
-//! Queue overflow drops the oldest notification and surfaces
-//! `WoopsaNotificationsLostException` on the next `WaitNotification`; the client
-//! recovers by acknowledging with `LastNotificationId = 0`.
+//! Notifications stay queued until acknowledged through `LastNotificationId`, so
+//! a lost HTTP response does not lose notifications.
+//! Queue overflow drops the oldest notification and makes every `WaitNotification`
+//! fail with `WoopsaNotificationsLostException` until the client acknowledges the
+//! loss with `LastNotificationId = 0`.
+//!
+//! Each subscription is sampled by one tokio task that is aborted as soon as the
+//! subscription is dropped (unregistered, channel expired, service dropped).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -53,6 +59,16 @@ impl Default for SubscriptionConfig {
 pub const MIN_NOTIFICATION_ID: i64 = 1;
 pub const MAX_NOTIFICATION_ID: i64 = 1_000_000_000;
 
+/// Upper bound of notifications per `WaitNotification` response (C# reference).
+pub const MAX_GROUPED_NOTIFICATION_COUNT: usize = 1000;
+/// Reset value of `LastNotificationId`: acknowledges lost notifications.
+const ID_RESET_LOST_NOTIFICATIONS: i64 = 0;
+/// Longer client-supplied intervals are clamped: keeps timer arithmetic from
+/// overflowing and is indistinguishable from "never" in practice.
+const MAX_INTERVAL: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+/// Fastest sampling/publishing cadence, protects the server from hot loops.
+const MIN_INTERVAL: Duration = Duration::from_millis(5);
+
 /// Wire names (C# `WoopsaSubscriptionServiceConst`).
 pub const SERVICE_NAME: &str = "SubscriptionService";
 pub const METHOD_CREATE_CHANNEL: &str = "CreateSubscriptionChannel";
@@ -70,21 +86,31 @@ pub type PropertyResolver =
     Arc<dyn Fn(&str) -> Option<(Arc<dyn WoopsaNode>, String)> + Send + Sync>;
 
 struct Subscription {
-    node: Arc<dyn WoopsaNode>,
-    property: String,
-    /// Last enqueued value — only changed values are notified (C# `IsSameValue`).
+    /// Last sampled value — only changed values are notified (C# `IsSameValue`).
     last_value: Option<WoopsaValue>,
-    /// Pending notifications not yet moved into the channel queue.
+    /// Sampled values waiting for the next publish tick.
     pending: Vec<WoopsaValue>,
     /// Whether this subscription runs in last-published-value-only mode.
     last_published_only: bool,
+    /// Sampling task; `None` for one-shot subscriptions.
+    sampler: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        if let Some(sampler) = &self.sampler {
+            sampler.abort();
+        }
+    }
 }
 
 struct Channel {
     subscriptions: HashMap<i64, Subscription>,
-    queue: Vec<QueuedNotification>,
+    queue: VecDeque<QueuedNotification>,
     capacity: usize,
-    overflowed: bool,
+    /// Set on overflow, cleared only by the client's explicit acknowledgement.
+    notifications_lost: bool,
+    /// Last *client* activity; publishing does not keep a channel alive.
     last_used: std::time::Instant,
 }
 
@@ -111,6 +137,8 @@ pub struct SubscriptionService {
     shared: Arc<Shared>,
     config: SubscriptionConfig,
     resolver: PropertyResolver,
+    /// Whether the periodic channel cleanup task has been started.
+    sweeper_started: AtomicBool,
 }
 
 /// Build the service and its WOOPSA object with all four methods wired.
@@ -131,6 +159,7 @@ pub fn build(
         }),
         config,
         resolver,
+        sweeper_started: AtomicBool::new(false),
     });
 
     let mut object = WoopsaObject::new(SERVICE_NAME);
@@ -258,12 +287,14 @@ fn arg_duration(args: &HashMap<String, WoopsaValue>, name: &str) -> Result<Durat
             "Negative interval {name}: {seconds}s"
         )));
     }
-    Ok(Duration::from_secs_f64(seconds))
+    // finite but beyond what Duration can hold: as good as "never"
+    Ok(Duration::try_from_secs_f64(seconds).unwrap_or(MAX_INTERVAL))
 }
 
 impl SubscriptionService {
     /// CreateSubscriptionChannel(NotificationQueueSize) → Integer.
     pub fn create_channel(&self, notification_queue_size: i64) -> i64 {
+        self.start_sweeper();
         let mut inner = self.shared.inner.lock().unwrap();
         let id = inner.next_channel_id;
         inner.next_channel_id += 1;
@@ -271,9 +302,9 @@ impl SubscriptionService {
             id,
             Channel {
                 subscriptions: HashMap::new(),
-                queue: Vec::new(),
+                queue: VecDeque::new(),
                 capacity: notification_queue_size.max(1) as usize,
-                overflowed: false,
+                notifications_lost: false,
                 last_used: std::time::Instant::now(),
             },
         );
@@ -303,43 +334,60 @@ impl SubscriptionService {
         })?;
 
         let last_published_only = monitor_interval == MONITOR_INTERVAL_LAST_PUBLISHED_VALUE_ONLY;
+        let one_shot = last_published_only && publish_interval == PUBLISH_INTERVAL_ONCE;
+        let runtime = if one_shot {
+            None
+        } else {
+            Some(tokio::runtime::Handle::try_current().map_err(|_| {
+                WoopsaError::other("RegisterSubscription needs a running tokio runtime")
+            })?)
+        };
 
-        let subscription_id = {
-            let mut inner = self.shared.inner.lock().unwrap();
-            let id = inner.next_subscription_id;
-            inner.next_subscription_id += 1;
-            let channel = inner
-                .channels
-                .get_mut(&channel_id)
-                .ok_or_else(|| invalid_channel(channel_id))?;
+        // User code runs outside the lock: it may be slow or panic.
+        let initial = node.read_property(&property).ok().map(stamped);
+
+        let mut inner = self.shared.inner.lock().unwrap();
+        if !inner.channels.contains_key(&channel_id) {
+            return Err(invalid_channel(channel_id));
+        }
+        let id = inner.next_subscription_id;
+        inner.next_subscription_id += 1;
+
+        // The task cannot touch the subscription before the lock is released.
+        let sampler = runtime.map(|runtime| {
+            runtime
+                .spawn(run_sampler(
+                    Arc::downgrade(&self.shared),
+                    SampledProperty {
+                        channel_id,
+                        subscription_id: id,
+                        node,
+                        property,
+                    },
+                    (!last_published_only)
+                        .then(|| monitor_interval.clamp(MIN_INTERVAL, MAX_INTERVAL)),
+                    publish_interval.clamp(MIN_INTERVAL, MAX_INTERVAL),
+                ))
+                .abort_handle()
+        });
+
+        if let Some(channel) = inner.channels.get_mut(&channel_id) {
             channel.last_used = std::time::Instant::now();
             channel.subscriptions.insert(
                 id,
                 Subscription {
-                    node: Arc::clone(&node),
-                    property: property.clone(),
-                    last_value: None,
-                    pending: Vec::new(),
+                    last_value: initial.clone(),
+                    pending: initial.into_iter().collect(),
                     last_published_only,
+                    sampler,
                 },
             );
-            id
-        };
-
-        // C# monitor ctor: force immediate publishing of the current value.
-        sample_and_enqueue(&self.shared, channel_id, subscription_id, true);
-
-        if !last_published_only || publish_interval > PUBLISH_INTERVAL_ONCE {
-            self.spawn_sampler(
-                channel_id,
-                subscription_id,
-                node,
-                property,
-                monitor_interval,
-                publish_interval,
-            );
         }
-        Ok(subscription_id)
+        // C# monitor ctor: force immediate publishing of the current value.
+        if publish_pending(&mut inner, channel_id, id) {
+            self.shared.cond.notify_all();
+        }
+        Ok(id)
     }
 
     /// UnregisterSubscription(SubscriptionChannel, SubscriptionId) → Logical.
@@ -350,15 +398,20 @@ impl SubscriptionService {
             .get_mut(&channel_id)
             .ok_or_else(|| invalid_channel(channel_id))?;
         channel.last_used = std::time::Instant::now();
-        Ok(channel.subscriptions.remove(&subscription_id).is_some())
+        let found = channel.subscriptions.remove(&subscription_id).is_some();
+        channel
+            .queue
+            .retain(|n| n.subscription_id != subscription_id);
+        Ok(found)
     }
 
     /// WaitNotification(SubscriptionChannel, LastNotificationId) → JsonData.
     ///
     /// Blocking with timeout (Condvar) — wrap in `spawn_blocking` from async.
-    /// An overdue overflow surfaces as `WoopsaNotificationsLostException`
-    /// before any notifications are delivered; the client then calls with
-    /// `LastNotificationId = 0` to acknowledge and re-sync.
+    /// `last_notification_id` acknowledges everything up to that id; delivered
+    /// notifications are repeated until acknowledged. After an overflow every
+    /// call fails with `WoopsaNotificationsLostException` until the client
+    /// acknowledges the loss with `LastNotificationId = 0`.
     pub fn wait_notification_blocking(
         &self,
         channel_id: i64,
@@ -374,28 +427,36 @@ impl SubscriptionService {
                 .ok_or_else(|| invalid_channel(channel_id))?;
             channel.last_used = std::time::Instant::now();
 
-            // Overflow is reported before delivering anything.
-            if channel.overflowed {
-                channel.overflowed = false;
+            if last_notification_id == ID_RESET_LOST_NOTIFICATIONS {
+                channel.notifications_lost = false;
+            } else if channel.notifications_lost {
                 return Err(WoopsaError::notifications_lost(
-                    "Notification queue overflow: some notifications were lost",
+                    "Notifications have been lost because the queue was full. Acknowledge the \
+                     error by calling WaitNotification with LastNotificationId = 0",
                 ));
+            } else {
+                while channel
+                    .queue
+                    .front()
+                    .is_some_and(|n| is_acknowledged(n.id, last_notification_id))
+                {
+                    channel.queue.pop_front();
+                }
             }
 
-            let batch: Vec<Value> = channel
-                .queue
-                .iter()
-                .filter(|n| n.id > last_notification_id)
-                .map(|n| {
-                    json!({
-                        "Value": value_result(&n.value),
-                        "SubscriptionId": n.subscription_id,
-                        "Id": n.id,
+            if !channel.queue.is_empty() {
+                let batch = channel
+                    .queue
+                    .iter()
+                    .take(MAX_GROUPED_NOTIFICATION_COUNT)
+                    .map(|n| {
+                        json!({
+                            "Value": value_result(&n.value),
+                            "SubscriptionId": n.subscription_id,
+                            "Id": n.id,
+                        })
                     })
-                })
-                .collect();
-            if !batch.is_empty() {
-                channel.queue.retain(|n| n.id <= last_notification_id);
+                    .collect();
                 return Ok(Value::Array(batch));
             }
 
@@ -412,156 +473,164 @@ impl SubscriptionService {
         }
     }
 
-    /// Drop channels unused beyond their lifetime (call periodically).
+    /// Drop channels unused beyond their lifetime. Runs automatically every
+    /// `channel_lifetime_check_interval` once a channel has been created.
     pub fn sweep_expired_channels(&self) {
-        let mut inner = self.shared.inner.lock().unwrap();
-        let lifetime = self.config.channel_lifetime;
-        inner
-            .channels
-            .retain(|_, ch| ch.last_used.elapsed() < lifetime);
+        sweep(&self.shared, self.config.channel_lifetime);
     }
 
-    /// Spawn the sampling/publishing loop for one subscription.
-    fn spawn_sampler(
-        &self,
-        channel_id: i64,
-        subscription_id: i64,
-        node: Arc<dyn WoopsaNode>,
-        property: String,
-        monitor_interval: Duration,
-        publish_interval: Duration,
-    ) {
-        let shared = Arc::clone(&self.shared);
-        let last_published_only = monitor_interval == MONITOR_INTERVAL_LAST_PUBLISHED_VALUE_ONLY;
-
-        // Sampling cadence: monitor interval, or the publish interval in
-        // last-published-value-only mode (C# DoPublish → DoMonitor).
-        let sample_interval = if last_published_only {
-            publish_interval
-        } else {
-            monitor_interval
+    /// Start the periodic cleanup on first use inside a runtime. Deferred from
+    /// `build`, which may legitimately run before the runtime exists.
+    fn start_sweeper(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
         };
-        let publish_spacing = if last_published_only {
-            Duration::ZERO
-        } else {
-            publish_interval
-        };
-
-        tokio::spawn(async move {
-            let mut last_publish =
-                tokio::time::Instant::now() - (publish_spacing + Duration::from_millis(1));
-            let mut interval = tokio::time::interval(sample_interval.max(Duration::from_millis(5)));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        if self.sweeper_started.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let shared = Arc::downgrade(&self.shared);
+        let lifetime = self.config.channel_lifetime;
+        let period = self
+            .config
+            .channel_lifetime_check_interval
+            .clamp(MIN_INTERVAL, MAX_INTERVAL);
+        runtime.spawn(async move {
             loop {
-                interval.tick().await;
-                keep_watching(&node, &property);
-                sample_and_enqueue(&shared, channel_id, subscription_id, false);
-                if publish_spacing.is_zero() || last_publish.elapsed() >= publish_spacing {
-                    publish_pending(&shared, channel_id);
-                    last_publish = tokio::time::Instant::now();
-                }
+                tokio::time::sleep(period).await;
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                sweep(&shared, lifetime);
             }
         });
     }
 }
 
-fn keep_watching(_node: &Arc<dyn WoopsaNode>, _property: &str) {
-    // Hook reserved for future re-resolution of moved properties;
-    // reading happens under the shared lock in sample_and_enqueue.
+fn sweep(shared: &Shared, lifetime: Duration) {
+    let mut inner = shared.inner.lock().unwrap();
+    inner
+        .channels
+        .retain(|_, ch| ch.last_used.elapsed() < lifetime);
 }
 
-/// Sample one subscription; enqueue when the value changed.
-/// `is_initial` enqueues unconditionally (registration-time force publish).
-fn sample_and_enqueue(shared: &Shared, channel_id: i64, subscription_id: i64, is_initial: bool) {
-    let mut inner = shared.inner.lock().unwrap();
-    let (value, last_published_only) = {
-        let Some(channel) = inner.channels.get_mut(&channel_id) else {
-            return;
-        };
-        let Some(subscription) = channel.subscriptions.get_mut(&subscription_id) else {
-            return;
-        };
-        let Ok(value) = subscription.node.read_property(&subscription.property) else {
-            return;
-        };
-        let changed = is_initial
-            || match &subscription.last_value {
-                None => true,
-                Some(prev) => {
-                    prev.as_text() != value.as_text() || prev.value_type() != value.value_type()
-                }
-            };
-        if !changed {
-            return;
-        }
-        (value, subscription.last_published_only)
-    };
+/// What a sampling task watches, and for whom.
+struct SampledProperty {
+    channel_id: i64,
+    subscription_id: i64,
+    node: Arc<dyn WoopsaNode>,
+    property: String,
+}
 
-    // C# stamps the value at enqueue time when it carries no time stamp.
-    let value = if value.timestamp().is_none() {
+/// Sampling/publishing loop of one subscription. `monitor_interval == None`
+/// means last-published-value-only: sample right before publishing.
+async fn run_sampler(
+    shared: std::sync::Weak<Shared>,
+    target: SampledProperty,
+    monitor_interval: Option<Duration>,
+    publish_interval: Duration,
+) {
+    let ticker = |period: Duration| {
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker
+    };
+    let mut monitor = ticker(monitor_interval.unwrap_or(MAX_INTERVAL));
+    let mut publish = ticker(publish_interval);
+    loop {
+        let publishing = tokio::select! {
+            _ = monitor.tick(), if monitor_interval.is_some() => false,
+            _ = publish.tick() => true,
+        };
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        if !publishing || monitor_interval.is_none() {
+            sample(&shared, &target);
+        }
+        if publishing {
+            let mut inner = shared.inner.lock().unwrap();
+            if publish_pending(&mut inner, target.channel_id, target.subscription_id) {
+                shared.cond.notify_all();
+            }
+        }
+    }
+}
+
+/// C# stamps the value at enqueue time when it carries no time stamp.
+fn stamped(value: WoopsaValue) -> WoopsaValue {
+    if value.timestamp().is_none() {
         value.with_timestamp(Utc::now())
     } else {
         value
-    };
-
-    if let Some(channel) = inner.channels.get_mut(&channel_id) {
-        if let Some(subscription) = channel.subscriptions.get_mut(&subscription_id) {
-            subscription.last_value = Some(value.clone());
-            if last_published_only {
-                subscription.pending.clear();
-            }
-            subscription.pending.push(value);
-        }
     }
-    drop(inner);
-    publish_pending(shared, channel_id);
 }
 
-/// Move all pending notifications into the channel queue, respecting capacity.
-fn publish_pending(shared: &Shared, channel_id: i64) {
-    let mut inner = shared.inner.lock().unwrap();
-
-    let drained: Vec<(i64, WoopsaValue)> = {
-        let Some(channel) = inner.channels.get_mut(&channel_id) else {
-            return;
-        };
-        let mut drained = Vec::new();
-        for (sub_id, subscription) in &mut channel.subscriptions {
-            for value in std::mem::take(&mut subscription.pending) {
-                drained.push((*sub_id, value));
-            }
-        }
-        drained
+/// Read the property and remember the value for publishing if it changed.
+fn sample(shared: &Shared, target: &SampledProperty) {
+    // User code runs outside the lock: it may be slow or panic.
+    let Ok(value) = target.node.read_property(&target.property) else {
+        return;
     };
-    if drained.is_empty() {
+    let mut inner = shared.inner.lock().unwrap();
+    let Some(subscription) = inner
+        .channels
+        .get_mut(&target.channel_id)
+        .and_then(|channel| channel.subscriptions.get_mut(&target.subscription_id))
+    else {
+        return;
+    };
+    let unchanged = subscription.last_value.as_ref().is_some_and(|last| {
+        last.as_text() == value.as_text() && last.value_type() == value.value_type()
+    });
+    if unchanged {
         return;
     }
+    let value = stamped(value);
+    subscription.last_value = Some(value.clone());
+    if subscription.last_published_only {
+        subscription.pending.clear();
+    }
+    subscription.pending.push(value);
+}
 
-    let ids: Vec<i64> = drained
-        .iter()
-        .map(|_| alloc_notification_id(&mut inner.next_notification_id))
-        .collect();
-
-    let mut moved = false;
-    if let Some(channel) = inner.channels.get_mut(&channel_id) {
-        channel.last_used = std::time::Instant::now();
-        for ((sub_id, value), id) in drained.into_iter().zip(ids) {
-            if channel.queue.len() >= channel.capacity {
-                channel.queue.remove(0);
-                channel.overflowed = true;
-            }
-            channel.queue.push(QueuedNotification {
-                subscription_id: sub_id,
-                value,
-                id,
-            });
-            moved = true;
+/// Move the pending values of one subscription into the channel queue,
+/// respecting its capacity. Returns whether anything was published.
+fn publish_pending(inner: &mut Inner, channel_id: i64, subscription_id: i64) -> bool {
+    let Some(channel) = inner.channels.get_mut(&channel_id) else {
+        return false;
+    };
+    let Some(subscription) = channel.subscriptions.get_mut(&subscription_id) else {
+        return false;
+    };
+    let values = std::mem::take(&mut subscription.pending);
+    if values.is_empty() {
+        return false;
+    }
+    if subscription.last_published_only {
+        // only the last value matters: replace what was not acknowledged yet
+        channel
+            .queue
+            .retain(|n| n.subscription_id != subscription_id);
+    }
+    for value in values {
+        if channel.queue.len() >= channel.capacity {
+            channel.queue.pop_front();
+            channel.notifications_lost = true;
         }
+        channel.queue.push_back(QueuedNotification {
+            subscription_id,
+            value,
+            id: alloc_notification_id(&mut inner.next_notification_id),
+        });
     }
-    if moved {
-        drop(inner);
-        shared.cond.notify_all();
-    }
+    true
+}
+
+/// Whether acknowledging `last` covers notification `id`. Ids wrap around at
+/// [`MAX_NOTIFICATION_ID`], hence the comparison on the id circle.
+fn is_acknowledged(id: i64, last: i64) -> bool {
+    (MIN_NOTIFICATION_ID..=MAX_NOTIFICATION_ID).contains(&last)
+        && (last - id).rem_euclid(MAX_NOTIFICATION_ID) < MAX_NOTIFICATION_ID / 2
 }
 
 fn alloc_notification_id(next: &mut i64) -> i64 {
@@ -692,13 +761,24 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
 
-        let err = service.wait_notification_blocking(channel, 0).unwrap_err();
+        let err = service.wait_notification_blocking(channel, 1).unwrap_err();
         assert!(matches!(err, WoopsaError::NotificationsLost(_)));
 
         // Acknowledge with 0 and receive whatever is left.
         let batch = service.wait_notification_blocking(channel, 0).unwrap();
         let arr = batch.as_array().unwrap();
         assert!(!arr.is_empty() && arr.len() <= 2);
+    }
+
+    #[test]
+    fn acknowledgement_survives_id_wrap_around() {
+        assert!(is_acknowledged(5, 5));
+        assert!(is_acknowledged(4, 5));
+        assert!(!is_acknowledged(6, 5));
+        assert!(is_acknowledged(MAX_NOTIFICATION_ID, 2));
+        assert!(!is_acknowledged(2, MAX_NOTIFICATION_ID));
+        assert!(!is_acknowledged(1, 0));
+        assert!(!is_acknowledged(1, i64::MIN));
     }
 
     #[test]

@@ -324,7 +324,11 @@ impl SubscriptionChannel {
     }
 
     /// Long-poll for notifications (`WaitNotification`); tracks the last
-    /// received notification id automatically.
+    /// received notification id automatically, which acknowledges the previous
+    /// batch.
+    ///
+    /// [`WoopsaError::NotificationsLost`] is returned once per queue overflow;
+    /// the next call acknowledges the loss and resumes with what is left.
     pub async fn wait_notifications(&mut self) -> Result<Vec<Value>, WoopsaError> {
         let mut args = HashMap::new();
         args.insert(
@@ -341,18 +345,23 @@ impl SubscriptionChannel {
         let result = self
             .client
             .invoke("/SubscriptionService/WaitNotification", &args)
-            .await?;
+            .await;
+        if matches!(result, Err(WoopsaError::NotificationsLost(_))) {
+            self.last_notification_id = 0;
+        }
+        let result = result?;
         let json = result.as_json()?;
         let batch = json
             .as_array()
             .cloned()
             .ok_or_else(|| WoopsaError::other("WaitNotification did not return an array"))?;
+        // Notifications arrive in order; ids wrap around, so no max() here.
         if let Some(last) = batch
-            .iter()
-            .map(|n| n.get("Id").and_then(Value::as_i64).unwrap_or(0))
-            .max()
+            .last()
+            .and_then(|n| n.get("Id"))
+            .and_then(Value::as_i64)
         {
-            self.last_notification_id = self.last_notification_id.max(last);
+            self.last_notification_id = last;
         }
         Ok(batch)
     }
