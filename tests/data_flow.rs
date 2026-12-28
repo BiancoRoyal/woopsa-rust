@@ -186,7 +186,7 @@ async fn lossy_proxy(upstream: std::net::SocketAddr, dropped: Arc<AtomicUsize>) 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        for n in 1.. {
+        for n in 1..=usize::MAX {
             let (mut downstream, _) = listener.accept().await.unwrap();
             let dropped = Arc::clone(&dropped);
             tokio::spawn(async move {

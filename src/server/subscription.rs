@@ -60,7 +60,7 @@ pub const MIN_NOTIFICATION_ID: i64 = 1;
 pub const MAX_NOTIFICATION_ID: i64 = 1_000_000_000;
 
 /// Upper bound of notifications per `WaitNotification` response (C# reference).
-pub const MAX_GROUPED_NOTIFICATION_COUNT: usize = 1000;
+const MAX_GROUPED_NOTIFICATION_COUNT: usize = 1000;
 /// Reset value of `LastNotificationId`: acknowledges lost notifications.
 const ID_RESET_LOST_NOTIFICATIONS: i64 = 0;
 /// Longer client-supplied intervals are clamped: keeps timer arithmetic from
