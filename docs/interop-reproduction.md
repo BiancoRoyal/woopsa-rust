@@ -68,3 +68,18 @@ cargo run --example interop_check --features server,client
 
 Exercises meta/read/write/invoke, MultiRequest and the complete subscription
 cycle including change notifications against the reference server.
+
+## 6. C# client → Rust server
+
+The CTT uses this crate's own client and therefore cannot notice when a foreign
+client phrases its requests differently. This run sends real data with the
+original `WoopsaClient` and compares it with what the Rust server holds:
+
+```sh
+cargo run --example weather_station --features server 8085 &
+cd interop/csharp-client
+dotnet run -p:WoopsaDll=<woopsa-cs>/Sources/DotNet/WoopsaDemoServer/bin/Debug/net10.0/Woopsa.dll \
+  -- http://127.0.0.1:8085/woopsa
+```
+
+Expected last line: `C# CLIENT -> RUST SERVER: ALL OK`.

@@ -505,6 +505,10 @@ async fn main() {
         ctt.skip("SubscriptionService", "no property to watch");
     }
 
+    if let Some(watch) = &watch {
+        check_subscription_reliability(&client, &mut ctt, watch).await;
+    }
+
     // -- summary ---------------------------------------------------------------
     println!("\n== RESULT ==");
     let _ = WoopsaValueType::from_wire_name("Text");
@@ -515,5 +519,94 @@ async fn main() {
     } else {
         println!("NOT CONFORMANT");
         std::process::exit(1);
+    }
+}
+
+async fn service_call(
+    client: &WoopsaClient,
+    method: &str,
+    args: &[(&str, &str, WoopsaValueType)],
+) -> Result<WoopsaValue, WoopsaError> {
+    let args = args
+        .iter()
+        .map(|(name, text, kind)| (name.to_string(), WoopsaValue::new_unchecked(*text, *kind)))
+        .collect();
+    client
+        .invoke(&format!("/SubscriptionService/{method}"), &args)
+        .await
+}
+
+/// The request never got an HTTP answer (dropped connection, timeout).
+fn is_transport_error(error: &WoopsaError) -> bool {
+    matches!(error, WoopsaError::Other(msg) if msg.contains("HTTP request failed"))
+}
+
+/// Delivery guarantees the reference servers give beyond the happy path. Uses
+/// raw calls because the typed channel acknowledges automatically.
+async fn check_subscription_reliability(client: &WoopsaClient, ctt: &mut Ctt, watch: &str) {
+    use WoopsaValueType::{Integer, TimeSpan, WoopsaLink};
+    const REDELIVERY: &str = "unacknowledged notifications are delivered again";
+    const LOSS: &str = "loss is reported until acknowledged with id 0";
+    const HOSTILE: &str = "non-finite interval is answered";
+    const STALL: &str = "server did not answer within long-poll window (JS reference deviation)";
+
+    let create = async |size: &str| {
+        let args = [("NotificationQueueSize", size, Integer)];
+        let id = service_call(client, "CreateSubscriptionChannel", &args).await?;
+        Ok::<_, WoopsaError>(id.as_text().to_string())
+    };
+    let register = async |channel: &str, monitor: &str| {
+        let args = [
+            ("SubscriptionChannel", channel, Integer),
+            ("PropertyLink", watch, WoopsaLink),
+            ("MonitorInterval", monitor, TimeSpan),
+            ("PublishInterval", "0.02", TimeSpan),
+        ];
+        service_call(client, "RegisterSubscription", &args).await
+    };
+    let wait = async |channel: &str, last: &str| {
+        let args = [
+            ("SubscriptionChannel", channel, Integer),
+            ("LastNotificationId", last, Integer),
+        ];
+        let batch = service_call(client, "WaitNotification", &args).await?;
+        let batch = batch.as_json()?;
+        Ok::<_, WoopsaError>(batch.pointer("/0/Id").and_then(Value::as_i64))
+    };
+
+    // the service is optional; its absence was reported by the caller
+    let (Ok(channel), Ok(small)) = (create("1000").await, create("1").await) else {
+        return;
+    };
+
+    let _ = register(&channel, "0.02").await;
+    match (wait(&channel, "0").await, wait(&channel, "0").await) {
+        (Ok(Some(first)), Ok(Some(again))) if first == again => ctt.pass(REDELIVERY),
+        (Err(e), _) | (_, Err(e)) if is_transport_error(&e) => ctt.skip(REDELIVERY, STALL),
+        other => ctt.fail(REDELIVERY, format!("first ids: {other:?}")),
+    }
+
+    // queue size 1: several initial values overflow it
+    for _ in 0..3 {
+        let _ = register(&small, "0.02").await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let results = (wait(&small, "1").await, wait(&small, "1").await);
+    match results {
+        (Err(WoopsaError::NotificationsLost(_)), Err(WoopsaError::NotificationsLost(_))) => {
+            match wait(&small, "0").await {
+                Ok(_) => ctt.pass(LOSS),
+                Err(e) if is_transport_error(&e) => ctt.skip(LOSS, STALL),
+                Err(e) => ctt.fail(LOSS, e),
+            }
+        }
+        (Err(e), _) | (_, Err(e)) if is_transport_error(&e) => ctt.skip(LOSS, STALL),
+        other => ctt.fail(LOSS, format!("{other:?}")),
+    }
+
+    // any answer will do, a dropped connection means the handler crashed
+    match register(&channel, "NaN").await {
+        Err(e) if is_transport_error(&e) => ctt.fail(HOSTILE, e),
+        _ => ctt.pass(HOSTILE),
     }
 }

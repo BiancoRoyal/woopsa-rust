@@ -30,6 +30,13 @@ jobs:
         run: cargo test
       - name: Test (all features)
         run: cargo test --all-features
+      - name: Compliance test tool against the Rust server
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --all-features --bins --examples
+          target/debug/examples/weather_station 8085 &
+          curl --retry 20 --retry-delay 1 --retry-connrefused -sf http://127.0.0.1:8085/woopsa/meta
+          target/debug/woopsa-ctt http://127.0.0.1:8085/woopsa
 
   msrv:
     runs-on: ubuntu-latest

@@ -14,6 +14,8 @@ supported by that reference
 | `GET …/meta` (root, no trailing slash) | ✅ | ✅ | ❌ 404 |
 | `GET …/meta/` (trailing slash) | ✅ (tolerated) | ✅ | ✅ (their canonical form) |
 | Form-urlencoded POST (`write`, `invoke`) | ✅ | ✅ | ✅ |
+| Write form field name | accepts `value` and `Value` | sends `Value`, accepts any case | sends `value` |
+| Unroutable URL | 404 with JSON error envelope | 404 HTML page | not checked |
 | `Cache-Control: no-cache, no-store` | ✅ | ✅ | not set |
 
 The Rust client tries both root-meta URL forms (`/meta`, then `/meta/`) to
@@ -57,6 +59,9 @@ echoes it.
 | Change notifications with monotonic `Id` | ✅ | ✅ | ✅ |
 | Id range 1 … 1_000_000_000 | ✅ | ✅ | ✅ |
 | Overflow → `WoopsaNotificationsLostException`, ack via `LastNotificationId=0` | ✅ | ✅ | ✅ |
+| Unacknowledged notifications are delivered again | ✅ | ✅ | ✅ (by source; not observable, see stall below) |
+| `PublishInterval` spaces notifications | ✅ | ✅ | ✅ (by source) |
+| Non-finite interval (`NaN`, `inf`) | ✅ 400 `WoopsaInvalidOperationException` | ◑ 500 | ✅ 400 |
 | Channel idle sweeping (lifetime) | ✅ 20 min (configurable) | ✅ 20 min | ✅ interval cleanup |
 | `WaitNotification` answers after ≤ 5 s when idle | ✅ | ✅ | ❌ **long-poll held open** (observed >20 s despite the 5 s timeout in source) |
 
@@ -76,11 +81,13 @@ not FAIL.
 
 | Server under test | Result |
 |---|---|
-| Rust `woopsa` server (weather_station example) | **15/15 PASS** |
-| C# reference `WoopsaDemoServer` (net10.0) | **14 PASS** + 1 documented deviation (malformed-write class) |
-| JS reference `simple-server.js` (node v24) | **12 PASS** + 2 documented deviations (id echo, wait-poll stall) |
+| Rust `woopsa` server (weather_station example) | **18/18 PASS** |
+| C# reference `WoopsaDemoServer` (net10.0) | **17 PASS** + 1 documented deviation (malformed-write class) |
+| JS reference `simple-server.js` (node v24) | **14 PASS** (one with missing id echo) + 3 SKIP caused by the wait-poll stall |
 
-CI runs the CTT against the Rust server on every push. The C# and JS
+CI runs the CTT against the Rust server (Linux job).
+`tests/data_flow.rs` proves that payloads arrive unchanged in both directions,
+including over connections that drop responses. The C# and JS
 reference servers are exercised manually via the commands documented in
 `docs/interop-reproduction.md` (their toolchains are outside this crate's
 CI budget).
