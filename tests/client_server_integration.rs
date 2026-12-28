@@ -74,7 +74,8 @@ async fn client_reads_writes_and_invokes() {
     assert_eq!(reread.as_text(), "700");
 
     let err = client.read("WeatherStation/Nope").await.unwrap_err();
-    assert!(err.to_string().contains("WoopsaNotFoundException"));
+    // typed errors: the server's WoopsaNotFoundException maps to NotFound
+    assert!(matches!(err, woopsa::WoopsaError::NotFound(_)));
 }
 
 #[tokio::test]

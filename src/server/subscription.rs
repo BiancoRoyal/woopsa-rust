@@ -281,10 +281,10 @@ fn arg_duration(args: &HashMap<String, WoopsaValue>, name: &str) -> Result<Durat
     let seconds = args
         .get(name)
         .ok_or_else(|| WoopsaError::invalid_operation(format!("Missing argument {name}")))?
-        .as_f64()?;
-    if !seconds.is_finite() || seconds < 0.0 {
+        .as_time_span_seconds()?;
+    if seconds < 0.0 {
         return Err(WoopsaError::invalid_operation(format!(
-            "Invalid interval {name}: {seconds}s"
+            "Negative interval {name}: {seconds}s"
         )));
     }
     // finite but beyond what Duration can hold: as good as "never"
@@ -329,6 +329,12 @@ impl SubscriptionService {
         }
 
         let link = WoopsaLink::parse(property_link)?;
+        // Ignoring the server part would deliver the values of another property.
+        if link.server_url.is_some() {
+            return Err(WoopsaError::invalid_operation(format!(
+                "Cannot subscribe to a property of another server: {property_link}"
+            )));
+        }
         let (node, property) = (self.resolver)(&link.path).ok_or_else(|| {
             WoopsaError::not_found(format!("Woopsa element not found : {property_link}"))
         })?;

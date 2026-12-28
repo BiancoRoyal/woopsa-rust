@@ -114,11 +114,19 @@ fn parse_requests(arg: &WoopsaValue) -> Result<Vec<MultiRequest>, WoopsaError> {
 fn handle_requests(root: &Arc<dyn WoopsaNode>, requests: &[MultiRequest]) -> Vec<Value> {
     requests
         .iter()
-        .map(|request| match handle_one(root, request) {
+        .map(|request| match guarded(|| handle_one(root, request)) {
             Ok(result) => json!({ "Id": request.id, "Result": result }),
             Err(e) => json!({ "Id": request.id, "Result": e.to_json() }),
         })
         .collect()
+}
+
+/// Run user code (getters, setters, methods); a panic becomes an error response.
+pub(super) fn guarded(
+    run: impl FnOnce() -> Result<Value, WoopsaError>,
+) -> Result<Value, WoopsaError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .unwrap_or_else(|_| Err(WoopsaError::other("The server code panicked")))
 }
 
 fn handle_one(root: &Arc<dyn WoopsaNode>, request: &MultiRequest) -> Result<Value, WoopsaError> {
@@ -133,7 +141,7 @@ fn handle_one(root: &Arc<dyn WoopsaNode>, request: &MultiRequest) -> Result<Valu
     }
 }
 
-fn handle_read(root: &Arc<dyn WoopsaNode>, path: &str) -> Result<Value, WoopsaError> {
+pub(super) fn handle_read(root: &Arc<dyn WoopsaNode>, path: &str) -> Result<Value, WoopsaError> {
     match resolve(root, path)? {
         Resolved::Property { node, property } => Ok(value_result(&node.read_property(property)?)),
         _ => Err(WoopsaError::invalid_operation(format!(
@@ -142,7 +150,7 @@ fn handle_read(root: &Arc<dyn WoopsaNode>, path: &str) -> Result<Value, WoopsaEr
     }
 }
 
-fn handle_meta(root: &Arc<dyn WoopsaNode>, path: &str) -> Result<Value, WoopsaError> {
+pub(super) fn handle_meta(root: &Arc<dyn WoopsaNode>, path: &str) -> Result<Value, WoopsaError> {
     match resolve(root, path)? {
         Resolved::Node(node) => Ok(meta_result(&*node)),
         _ => Err(WoopsaError::invalid_operation(format!(
@@ -151,13 +159,13 @@ fn handle_meta(root: &Arc<dyn WoopsaNode>, path: &str) -> Result<Value, WoopsaEr
     }
 }
 
-fn handle_write(
+pub(super) fn handle_write(
     root: &Arc<dyn WoopsaNode>,
     path: &str,
     value: Option<Value>,
 ) -> Result<Value, WoopsaError> {
     let value = value.ok_or_else(|| {
-        WoopsaError::invalid_operation(format!("MultiRequest write to {path} missing Value"))
+        WoopsaError::invalid_operation(format!("Write to {path} without a value"))
     })?;
 
     match resolve(root, path)? {
@@ -175,7 +183,7 @@ fn handle_write(
     }
 }
 
-fn handle_invoke(
+pub(super) fn handle_invoke(
     root: &Arc<dyn WoopsaNode>,
     path: &str,
     arguments: &HashMap<String, Value>,
@@ -185,6 +193,11 @@ fn handle_invoke(
             let meta = node
                 .method_meta(method)
                 .ok_or_else(|| WoopsaError::not_found(path.to_string()))?;
+            if arguments.len() > meta.argument_infos.len() {
+                return Err(WoopsaError::invalid_operation(format!(
+                    "Wrong argument count for method {method}"
+                )));
+            }
             let mut bound = HashMap::new();
             for arg in &meta.argument_infos {
                 let raw = arguments
@@ -203,6 +216,10 @@ fn handle_invoke(
                 );
             }
             let result = node.invoke_method(method, &bound)?;
+            // void methods return no data: a bare `null`, without an envelope
+            if result.value_type() == WoopsaValueType::Null {
+                return Ok(Value::Null);
+            }
             Ok(value_result(&result))
         }
         _ => Err(WoopsaError::invalid_operation(format!(

@@ -74,13 +74,14 @@ impl WoopsaValueType {
 
     /// Whether the JSON representation of a value of this type is a quoted string.
     ///
-    /// Mirrors `MustQuote` of the C# reference: `JsonData`, `Real`, `Integer`,
-    /// `Logical` and `TimeSpan` are emitted as raw JSON, everything else is quoted.
+    /// `JsonData`, `Real`, `Integer`, `Logical` and `TimeSpan` are emitted as raw
+    /// JSON and `Null` as JSON `null`; everything else is quoted.
     #[must_use]
     pub fn is_quoted_on_wire(&self) -> bool {
         !matches!(
             self,
-            WoopsaValueType::JsonData
+            WoopsaValueType::Null
+                | WoopsaValueType::JsonData
                 | WoopsaValueType::Real
                 | WoopsaValueType::Integer
                 | WoopsaValueType::Logical
@@ -107,8 +108,8 @@ pub struct WoopsaValue {
 }
 
 impl WoopsaValue {
-    /// The null value. Note that the C# reference serializes `Null` with an
-    /// empty text (not JSON `null`); we follow the reference for interoperability.
+    /// The null value: empty text, JSON `null` on the wire as specified. (The C#
+    /// server sends `""` instead; clients of all references accept both.)
     #[must_use]
     pub fn null() -> Self {
         WoopsaValue {
@@ -137,18 +138,14 @@ impl WoopsaValue {
                 .parse::<i64>()
                 .map(|_| ())
                 .map_err(|_| WoopsaError::cast(value_type, as_text)),
-            WoopsaValueType::Real => as_text
-                .parse::<f64>()
-                .map(|_| ())
-                .map_err(|_| WoopsaError::cast(value_type, as_text)),
-            WoopsaValueType::TimeSpan => parse_time_span(as_text).map(|_| ()),
+            WoopsaValueType::Real | WoopsaValueType::TimeSpan => {
+                parse_finite(as_text, value_type).map(|_| ())
+            }
             WoopsaValueType::Logical => match as_text {
                 "true" | "false" => Ok(()),
                 _ => Err(WoopsaError::cast(value_type, as_text)),
             },
-            WoopsaValueType::DateTime => DateTime::parse_from_rfc3339(as_text)
-                .map(|_| ())
-                .map_err(|_| WoopsaError::cast(value_type, as_text)),
+            WoopsaValueType::DateTime => parse_date_time(as_text).map(|_| ()),
             WoopsaValueType::Null
             | WoopsaValueType::Text
             | WoopsaValueType::WoopsaLink
@@ -234,16 +231,17 @@ impl WoopsaValue {
     /// Typed access: date time.
     pub fn as_datetime(&self) -> Result<DateTime<Utc>, WoopsaError> {
         match self.value_type {
-            WoopsaValueType::DateTime => DateTime::parse_from_rfc3339(&self.as_text)
-                .map(|d| d.with_timezone(&Utc))
-                .map_err(|_| WoopsaError::cast(self.value_type, &self.as_text)),
+            WoopsaValueType::DateTime => parse_date_time(&self.as_text),
             other => Err(WoopsaError::wrong_type(other, WoopsaValueType::DateTime)),
         }
     }
 
     /// Typed access: time span as [`std::time::Duration`].
+    ///
+    /// Negative time spans are invalid inputs for a [`std::time::Duration`];
+    /// use [`WoopsaValue::as_time_span_seconds`] when the sign matters.
     pub fn as_duration(&self) -> Result<std::time::Duration, WoopsaError> {
-        let seconds = self.as_f64()?;
+        let seconds = self.as_time_span_seconds()?;
         if seconds < 0.0 {
             return Err(WoopsaError::invalid_operation(format!(
                 "Negative TimeSpan is not representable as std::time::Duration: {seconds}"
@@ -251,6 +249,15 @@ impl WoopsaValue {
         }
         std::time::Duration::try_from_secs_f64(seconds)
             .map_err(|_| WoopsaError::cast(self.value_type, &self.as_text))
+    }
+
+    /// Typed access: time span as signed seconds (the wire semantics —
+    /// the specification allows negative time spans).
+    pub fn as_time_span_seconds(&self) -> Result<f64, WoopsaError> {
+        match self.value_type {
+            WoopsaValueType::TimeSpan => parse_finite(&self.as_text, self.value_type),
+            other => Err(WoopsaError::wrong_type(other, WoopsaValueType::TimeSpan)),
+        }
     }
 
     /// Parsed JSON for JsonData values.
@@ -264,12 +271,34 @@ impl WoopsaValue {
     }
 }
 
-/// Seconds of a time span; `inf`/`NaN` parse as f64 but are no time spans.
-fn parse_time_span(text: &str) -> Result<f64, WoopsaError> {
+/// `inf`/`NaN` parse as f64 but have no JSON number representation.
+fn parse_finite(text: &str, value_type: WoopsaValueType) -> Result<f64, WoopsaError> {
     match text.parse::<f64>() {
-        Ok(seconds) if seconds.is_finite() => Ok(seconds),
-        _ => Err(WoopsaError::cast(WoopsaValueType::TimeSpan, text)),
+        Ok(number) if number.is_finite() => Ok(number),
+        _ => Err(WoopsaError::cast(value_type, text)),
     }
+}
+
+/// ISO-8601 as in ECMAScript 5.1, section 15.9.1.15 (the format the WOOPSA
+/// specification refers to): month, day, time, seconds and offset are optional.
+fn parse_date_time(text: &str) -> Result<DateTime<Utc>, WoopsaError> {
+    let parse = |text: &str| DateTime::parse_from_rfc3339(text).map(|d| d.with_timezone(&Utc));
+    parse(text)
+        .or_else(|_| {
+            let (date, time) = text.split_once('T').unwrap_or((text, "00:00"));
+            let date = match date.len() {
+                4 => format!("{date}-01-01"),
+                7 => format!("{date}-01"),
+                _ => date.to_string(),
+            };
+            let (clock, offset) = match time.find(['Z', '+', '-']) {
+                Some(at) => time.split_at(at),
+                None => (time, "Z"),
+            };
+            let seconds = if clock.len() == 5 { ":00" } else { "" };
+            parse(&format!("{date}T{clock}{seconds}{offset}"))
+        })
+        .map_err(|_| WoopsaError::cast(WoopsaValueType::DateTime, text))
 }
 
 impl From<bool> for WoopsaValue {
@@ -368,7 +397,8 @@ mod tests {
 
     #[test]
     fn must_quote_matches_reference() {
-        // Raw on the wire:
+        // Raw on the wire (Null deviates from C#, see `WoopsaValue::null`):
+        assert!(!WoopsaValueType::Null.is_quoted_on_wire());
         assert!(!WoopsaValueType::Real.is_quoted_on_wire());
         assert!(!WoopsaValueType::Integer.is_quoted_on_wire());
         assert!(!WoopsaValueType::Logical.is_quoted_on_wire());
@@ -379,7 +409,6 @@ mod tests {
         assert!(WoopsaValueType::DateTime.is_quoted_on_wire());
         assert!(WoopsaValueType::WoopsaLink.is_quoted_on_wire());
         assert!(WoopsaValueType::ResourceUrl.is_quoted_on_wire());
-        assert!(WoopsaValueType::Null.is_quoted_on_wire());
     }
 
     #[test]
@@ -416,6 +445,11 @@ mod tests {
     fn duration_negatives_rejected() {
         let v = WoopsaValue::new_unchecked("-5", WoopsaValueType::TimeSpan);
         assert!(v.as_duration().is_err());
+        // signed accessor keeps the wire semantics (spec allows negatives)
+        assert_eq!(v.as_time_span_seconds().unwrap(), -5.0);
+        // outside TimeSpan type
+        let v: WoopsaValue = 3.into();
+        assert!(v.as_time_span_seconds().is_err());
     }
 
     #[test]

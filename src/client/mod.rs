@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::error::{WoopsaError, WoopsaErrorType};
+use crate::error::WoopsaError;
 use crate::value::{WoopsaValue, WoopsaValueType};
 
 /// A WOOPSA client bound to a server URL (including the route prefix,
@@ -18,6 +18,10 @@ pub struct WoopsaClient {
     http: reqwest::Client,
     /// Base URL without trailing slash, e.g. `http://host:8080/woopsa`.
     base: String,
+    /// Upper bound for a single request. `None` = no client-side bound
+    /// (server-side long-polling governs). The CTT and other strict users
+    /// set this to guard against servers that never answer.
+    request_timeout: Option<std::time::Duration>,
 }
 
 impl WoopsaClient {
@@ -28,13 +32,55 @@ impl WoopsaClient {
         let http = reqwest::Client::builder()
             .build()
             .map_err(|e| WoopsaError::other(format!("Cannot build HTTP client: {e}")))?;
-        Ok(WoopsaClient { http, base })
+        Ok(WoopsaClient {
+            http,
+            base,
+            request_timeout: None,
+        })
+    }
+
+    /// Bound every request to `timeout`. Strongly recommended against
+    /// third-party servers: some reference implementations hold
+    /// `WaitNotification` long-polls indefinitely when idle.
+    #[must_use]
+    pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.request_timeout = Some(timeout);
+        self
+    }
+
+    /// `{base}/{verb}/{path}`; names are percent-encoded, so `path` must not be.
+    fn url(&self, verb: &str, path: &str) -> Result<String, WoopsaError> {
+        let invalid = || WoopsaError::other(format!("Invalid server URL: {}", self.base));
+        let mut url = reqwest::Url::parse(&self.base).map_err(|_| invalid())?;
+        url.path_segments_mut()
+            .map_err(|()| invalid())?
+            .pop_if_empty()
+            .push(verb)
+            .extend(crate::path::path_segments(path));
+        Ok(url.into())
+    }
+
+    fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
+        let builder = self.http.request(method, url);
+        match self.request_timeout {
+            Some(t) => builder.timeout(t),
+            None => builder,
+        }
     }
 
     /// `GET {base}/meta/{path}` — object metadata.
     pub async fn meta(&self, path: &str) -> Result<Value, WoopsaError> {
-        let url = format!("{}/meta/{}", self.base, path.trim_start_matches('/'));
-        self.get_json(&url).await
+        // Reference servers differ on the root meta URL: the C# server serves
+        // `/meta` (and `/meta/`), the JavaScript reference only `/meta/`.
+        // Try the canonical URL first, fall back to the trailing-slash variant.
+        let is_root = path.trim_matches('/').is_empty();
+        match self.get_json(&self.url("meta", path)?).await {
+            Ok(json) => Ok(json),
+            Err(WoopsaError::Other(_)) if is_root => {
+                self.get_json(&format!("{}/meta/", self.base)).await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// `GET {base}/read/{path}` — property value.
@@ -44,17 +90,16 @@ impl WoopsaClient {
     }
 
     async fn read_raw(&self, path: &str) -> Result<Value, WoopsaError> {
-        let url = format!("{}/read/{}", self.base, path.trim_start_matches('/'));
+        let url = self.url("read", path)?;
         self.get_json(&url).await
     }
 
     /// `POST {base}/write/{path}` — write, returns the applied value.
     pub async fn write(&self, path: &str, value: &WoopsaValue) -> Result<WoopsaValue, WoopsaError> {
-        let url = format!("{}/write/{}", self.base, path.trim_start_matches('/'));
+        let url = self.url("write", path)?;
         let form = [("value", value.as_text())];
         let response = self
-            .http
-            .post(&url)
+            .request(reqwest::Method::POST, &url)
             .form(&form)
             .send()
             .await
@@ -69,14 +114,13 @@ impl WoopsaClient {
         path: &str,
         arguments: &HashMap<String, WoopsaValue>,
     ) -> Result<WoopsaValue, WoopsaError> {
-        let url = format!("{}/invoke/{}", self.base, path.trim_start_matches('/'));
+        let url = self.url("invoke", path)?;
         let form: Vec<(String, String)> = arguments
             .iter()
             .map(|(k, v)| (k.clone(), v.as_text().to_string()))
             .collect();
         let response = self
-            .http
-            .post(&url)
+            .request(reqwest::Method::POST, &url)
             .form(&form)
             .send()
             .await
@@ -107,8 +151,7 @@ impl WoopsaClient {
 
     async fn get_json(&self, url: &str) -> Result<Value, WoopsaError> {
         let response = self
-            .http
-            .get(url)
+            .request(reqwest::Method::GET, url)
             .send()
             .await
             .map_err(|e| WoopsaError::other(format!("HTTP request failed: {e}")))?;
@@ -121,6 +164,10 @@ impl WoopsaClient {
             .text()
             .await
             .map_err(|e| WoopsaError::other(format!("Cannot read response body: {e}")))?;
+        // Void methods return no data; some servers send an empty body for that.
+        if status.is_success() && text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
         let json: Value = serde_json::from_str(&text)
             .map_err(|e| WoopsaError::other(format!("Invalid JSON response: {e}")))?;
         if !status.is_success() {
@@ -133,9 +180,35 @@ impl WoopsaClient {
                 .get("Type")
                 .and_then(Value::as_str)
                 .unwrap_or("WoopsaException");
-            return Err(WoopsaError::other(format!("{type_name}: {message}")));
+            return Err(error_from_wire(type_name, message, status.as_u16()));
         }
         Ok(json)
+    }
+}
+
+/// Map a wire error (`{"Error":true,"Message":…,"Type":…}` + HTTP status) to a
+/// typed [`WoopsaError`], mirroring the C# `DeserializeError` semantics.
+fn error_from_wire(type_name: &str, message: &str, http_status: u16) -> WoopsaError {
+    match crate::error::WoopsaErrorType::from_wire_name(type_name) {
+        Ok(kind) => match kind {
+            crate::error::WoopsaErrorType::NotFound => WoopsaError::NotFound(message.into()),
+            crate::error::WoopsaErrorType::InvalidOperationException => {
+                WoopsaError::InvalidOperation(message.into())
+            }
+            crate::error::WoopsaErrorType::NotificationsLost => {
+                WoopsaError::NotificationsLost(message.into())
+            }
+            crate::error::WoopsaErrorType::InvalidSubscriptionChannel => {
+                WoopsaError::InvalidSubscriptionChannel(message.into())
+            }
+            crate::error::WoopsaErrorType::Exception => WoopsaError::Other(message.into()),
+        },
+        // unknown type name: fall back to the HTTP status mapping
+        Err(_) => match http_status {
+            404 => WoopsaError::NotFound(message.into()),
+            400 => WoopsaError::InvalidOperation(message.into()),
+            _ => WoopsaError::Other(format!("{type_name}: {message}")),
+        },
     }
 }
 
@@ -151,7 +224,7 @@ pub fn parse_value_envelope(json: &Value) -> Result<WoopsaValue, WoopsaError> {
             .get("Type")
             .and_then(Value::as_str)
             .unwrap_or("WoopsaException");
-        return Err(WoopsaError::other(format!("{type_name}: {message}")));
+        return Err(error_from_wire(type_name, message, 500));
     }
 
     let value_type = WoopsaValueType::from_wire_name(
@@ -196,6 +269,11 @@ pub struct SubscriptionChannel {
     last_notification_id: i64,
 }
 
+/// Default monitor interval of the JavaScript reference client (20 ms).
+pub const DEFAULT_MONITOR_INTERVAL: Duration = Duration::from_millis(20);
+/// Default publish interval of the JavaScript reference client (50 ms).
+pub const DEFAULT_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
+
 impl SubscriptionChannel {
     /// Create a subscription channel on the server (`CreateSubscriptionChannel`).
     pub async fn create(client: &WoopsaClient, queue_size: i64) -> Result<Self, WoopsaError> {
@@ -215,6 +293,11 @@ impl SubscriptionChannel {
     }
 
     /// Register a property subscription (`RegisterSubscription`).
+    ///
+    /// Interval semantics follow the specification: `monitor_interval` is how
+    /// often the value is checked, `publish_interval` the minimum spacing
+    /// between notifications. [`DEFAULT_MONITOR_INTERVAL`] and
+    /// [`DEFAULT_PUBLISH_INTERVAL`] mirror the JavaScript reference client.
     pub async fn register(
         &mut self,
         property_path: &str,
@@ -274,16 +357,10 @@ impl SubscriptionChannel {
             .client
             .invoke("/SubscriptionService/WaitNotification", &args)
             .await;
-        let result = match result {
-            // Wire errors reach the client as `Other("<wire name>: <message>")`.
-            Err(WoopsaError::Other(message))
-                if message.starts_with(WoopsaErrorType::NotificationsLost.as_str()) =>
-            {
-                self.last_notification_id = 0;
-                return Err(WoopsaError::NotificationsLost(message));
-            }
-            other => other?,
-        };
+        if matches!(result, Err(WoopsaError::NotificationsLost(_))) {
+            self.last_notification_id = 0;
+        }
+        let result = result?;
         let json = result.as_json()?;
         let batch = json
             .as_array()
@@ -325,11 +402,30 @@ mod tests {
 
     #[test]
     fn parses_error_envelope() {
+        // typed: known wire names map to their WoopsaError variant
         let err = parse_value_envelope(&serde_json::json!({
             "Error": true, "Message": "nope", "Type": "WoopsaNotFoundException"
         }))
         .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("WoopsaNotFoundException"), "{msg}");
+        assert!(matches!(err, WoopsaError::NotFound(_)));
+        assert_eq!(err.to_string(), "Woopsa element not found: nope");
+
+        let err = parse_value_envelope(&serde_json::json!({
+            "Error": true, "Message": "nope", "Type": "WoopsaInvalidOperationException"
+        }))
+        .unwrap_err();
+        assert!(matches!(err, WoopsaError::InvalidOperation(_)));
+
+        let err = parse_value_envelope(&serde_json::json!({
+            "Error": true, "Message": "chan gone", "Type": "WoopsaInvalidSubscriptionChannelException"
+        }))
+        .unwrap_err();
+        assert!(matches!(err, WoopsaError::InvalidSubscriptionChannel(_)));
+
+        // unknown type name falls back to the HTTP status mapping
+        let err = error_from_wire("SomeVendorError", "boom", 404);
+        assert!(matches!(err, WoopsaError::NotFound(_)));
+        let err = error_from_wire("SomeVendorError", "boom", 500);
+        assert!(err.to_string().contains("SomeVendorError"));
     }
 }

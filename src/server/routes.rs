@@ -7,26 +7,28 @@
 //! - `POST /{prefix}/invoke/{path}` — form `{arg}={value}…`, method invoke
 //!
 //! Responses are JSON with `Cache-Control: no-cache, no-store`; errors map to
-//! HTTP 404/400/500 with a JSON `{"Error":true,"Message":…,"Type":…}` body.
-//! `invoke` of WaitNotification is special-cased to run the blocking Condvar
-//! wait inside `spawn_blocking` (C# blocks the HTTP thread similarly).
+//! HTTP 404/400/500 with a JSON `{"Error":true,"Message":…,"Type":…}` body and
+//! the message in the status line. The verbs share their implementation with
+//! [`crate::server::multirequest`], so both ways behave the same.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::Router;
-use axum::extract::{Path, State};
+use axum::body::Body;
+use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
+use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{RequestExt, Router};
+use http_body_util::{BodyExt, LengthLimitError};
+use hyper::ext::ReasonPhrase;
 use serde_json::Value;
 
 use crate::error::WoopsaError;
-use crate::meta::{meta_result, value_result};
 use crate::node::WoopsaNode;
-use crate::server::resolver::{Resolved, resolve};
-use crate::server::subscription::{METHOD_WAIT_NOTIFICATION, SERVICE_NAME};
-use crate::value::{WoopsaValue, WoopsaValueType};
+use crate::server::multirequest::{guarded, handle_invoke, handle_meta, handle_read, handle_write};
 
 /// Shared server state (root node + subscription engine).
 pub struct WoopsaServerState {
@@ -44,9 +46,14 @@ pub fn router(state: Arc<WoopsaServerState>) -> Router {
             "/{prefix}/meta/{*path}",
             get(meta_route).with_state(Arc::clone(&state)),
         )
-        // … and the root meta on the bare prefix.
+        // … the root meta on the bare prefix, and tolerated trailing slash
+        // (the C# server treats `meta/` as the root, so we accept it too).
         .route(
             "/{prefix}/meta",
+            get(meta_root).with_state(Arc::clone(&state)),
+        )
+        .route(
+            "/{prefix}/meta/",
             get(meta_root).with_state(Arc::clone(&state)),
         )
         .route(
@@ -77,15 +84,35 @@ fn json_response(value: Value) -> Response {
         .into_response()
 }
 
+/// Longest error description repeated in the HTTP status line.
+const MAX_REASON_LENGTH: usize = 200;
+
 fn error_response(error: WoopsaError) -> Response {
-    let status = StatusCode::from_u16(error.error_type().http_status())
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (
-        status,
+    // Printable ASCII only: the message may quote client input.
+    let reason: String = error
+        .to_string()
+        .chars()
+        .take(MAX_REASON_LENGTH)
+        .map(|c| match c {
+            ' '..='~' => c,
+            _ if c.is_control() => ' ',
+            _ => '?',
+        })
+        .collect();
+    let mut response = (
+        error.http_status(),
         [(header::CACHE_CONTROL, NO_CACHE)],
         axum::Json(error.to_json()),
     )
-        .into_response()
+        .into_response();
+    if let Ok(reason) = ReasonPhrase::try_from(reason) {
+        response.extensions_mut().insert(reason);
+    }
+    response
+}
+
+fn verb_response(result: Result<Value, WoopsaError>) -> Response {
+    result.map_or_else(error_response, json_response)
 }
 
 /// Unknown verb, or a verb used with the wrong HTTP method (404 like in C#).
@@ -96,189 +123,130 @@ async fn unroutable(method: axum::http::Method, uri: axum::http::Uri) -> Respons
     )))
 }
 
-/// `GET /{prefix}/meta/{path}` — resolve and serialize node metadata.
-async fn meta_route(
-    State(state): State<Arc<WoopsaServerState>>,
-    Path((_prefix, path)): Path<(String, String)>,
-) -> Response {
-    match resolve(&state.root, &path) {
-        Ok(Resolved::Node(node)) => json_response(meta_result(&*node)),
-        Ok(_) => error_response(WoopsaError::invalid_operation(format!(
-            "Cannot get metadata of a non-container for path {path}"
-        ))),
-        Err(e) => error_response(e),
+/// Woopsa path of the request; undecodable paths yield a Woopsa error.
+struct WoopsaPath(String);
+
+impl<S: Send + Sync> FromRequestParts<S> for WoopsaPath {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Response> {
+        Path::<(String, String)>::from_request_parts(parts, state)
+            .await
+            .map(|Path((_prefix, path))| WoopsaPath(path))
+            .map_err(|e| error_response(WoopsaError::invalid_operation(e.body_text())))
     }
+}
+
+/// Form fields of the request; unreadable bodies yield a Woopsa error.
+struct Form(HashMap<String, Value>);
+
+impl<S: Send + Sync> FromRequest<S> for Form {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, _state: &S) -> Result<Self, Response> {
+        read_body(request.into_limited_body())
+            .await
+            .map(|body| Form(parse_form(&body)))
+            .map_err(error_response)
+    }
+}
+
+/// How long the rest of an oversized request is read before answering.
+const MAX_DISCARD_TIME: Duration = Duration::from_secs(10);
+
+async fn read_body(mut body: Body) -> Result<Vec<u8>, WoopsaError> {
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => bytes.extend_from_slice(frame.data_ref().map_or(&[], |data| data)),
+            Err(error) if exceeds_limit(&error) => {
+                drop(bytes);
+                // Closing while the client still sends would reset the
+                // connection, and the client would never see the error.
+                let _ = tokio::time::timeout(MAX_DISCARD_TIME, discard(body)).await;
+                return Err(WoopsaError::invalid_operation("Request body too large"));
+            }
+            Err(error) => {
+                return Err(WoopsaError::invalid_operation(format!(
+                    "Request body unreadable: {error}"
+                )));
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// Reads the rest of a body that exceeds its limit without keeping it.
+async fn discard(mut body: Body) {
+    while let Some(frame) = body.frame().await {
+        if frame.is_err_and(|error| !exceeds_limit(&error)) {
+            return;
+        }
+        // Lets the timeout end the loop even if data is always available.
+        tokio::task::yield_now().await;
+    }
+}
+
+fn exceeds_limit(error: &axum::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(error) = source {
+        if error.is::<LengthLimitError>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
+fn parse_form(body: &[u8]) -> HashMap<String, Value> {
+    form_urlencoded::parse(body)
+        .map(|(k, v)| (k.into_owned(), Value::String(v.into_owned())))
+        .collect()
+}
+
+type SharedState = State<Arc<WoopsaServerState>>;
+
+/// `GET /{prefix}/meta/{path}` — resolve and serialize node metadata.
+async fn meta_route(State(state): SharedState, WoopsaPath(path): WoopsaPath) -> Response {
+    verb_response(guarded(|| handle_meta(&state.root, &path)))
 }
 
 /// `GET /{prefix}/meta` — metadata of the root node itself.
-async fn meta_root(State(state): State<Arc<WoopsaServerState>>) -> Response {
-    json_response(meta_result(&*state.root))
+async fn meta_root(State(state): SharedState) -> Response {
+    verb_response(guarded(|| handle_meta(&state.root, "")))
 }
 
 /// `GET /{prefix}/read/{path}` — read the property value.
-async fn read_route(
-    State(state): State<Arc<WoopsaServerState>>,
-    Path((_prefix, path)): Path<(String, String)>,
-) -> Response {
-    match resolve(&state.root, &path) {
-        Ok(Resolved::Property { node, property }) => match node.read_property(property) {
-            Ok(v) => json_response(value_result(&v)),
-            Err(e) => error_response(e),
-        },
-        Ok(_) => error_response(WoopsaError::invalid_operation(format!(
-            "Cannot read value of a non-WoopsaProperty for path {path}"
-        ))),
-        Err(e) => error_response(e),
-    }
-}
-
-fn parse_form(body: &[u8]) -> HashMap<String, String> {
-    form_urlencoded::parse(body)
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect()
+async fn read_route(State(state): SharedState, WoopsaPath(path): WoopsaPath) -> Response {
+    verb_response(guarded(|| handle_read(&state.root, &path)))
 }
 
 /// `POST /{prefix}/write/{path}` — write the form field `value`.
 async fn write_route(
-    State(state): State<Arc<WoopsaServerState>>,
-    Path((_prefix, path)): Path<(String, String)>,
-    body: axum::body::Bytes,
+    State(state): SharedState,
+    WoopsaPath(path): WoopsaPath,
+    Form(mut form): Form,
 ) -> Response {
-    let form = parse_form(&body);
-
-    let resolution = match resolve(&state.root, &path) {
-        Ok(r) => r,
-        Err(e) => return error_response(e),
-    };
-
-    let Resolved::Property { node, property } = resolution else {
-        return error_response(WoopsaError::invalid_operation(format!(
-            "Cannot write value of a non-WoopsaProperty for path {path}"
-        )));
-    };
-
-    let Some(meta) = node.property_meta(property) else {
-        return error_response(WoopsaError::not_found(format!(
-            "Woopsa property not found : {property}"
-        )));
-    };
-
     // The C# client sends `Value`, the JavaScript client `value`.
-    let Some(text) = form.get("value").or_else(|| form.get("Value")) else {
-        return error_response(WoopsaError::invalid_operation("Missing form field 'value'"));
-    };
-
-    let value = match WoopsaValue::new_checked(text, meta.value_type) {
-        Ok(v) => v,
-        Err(e) => return error_response(e),
-    };
-
-    match node.write_property(property, value) {
-        // Spec v1.2.1: the server replies with the value that was written.
-        Ok(applied) => json_response(value_result(&applied)),
-        Err(e) => error_response(e),
-    }
+    let value = form.remove("value").or_else(|| form.remove("Value"));
+    verb_response(guarded(|| handle_write(&state.root, &path, value)))
 }
 
 /// `POST /{prefix}/invoke/{path}` — invoke a method with named form arguments.
 async fn invoke_route(
-    State(state): State<Arc<WoopsaServerState>>,
-    Path((_prefix, path)): Path<(String, String)>,
-    body: axum::body::Bytes,
+    State(state): SharedState,
+    WoopsaPath(path): WoopsaPath,
+    Form(arguments): Form,
 ) -> Response {
-    let form = parse_form(&body);
-
-    let resolution = match resolve(&state.root, &path) {
-        Ok(r) => r,
-        Err(e) => return error_response(e),
-    };
-
-    let Resolved::Method { node, method } = resolution else {
-        return error_response(WoopsaError::invalid_operation(format!(
-            "Cannot invoke a non-WoopsaMethod for path {path}"
-        )));
-    };
-
-    let Some(meta) = node.method_meta(method) else {
-        return error_response(WoopsaError::not_found(format!(
-            "Woopsa method not found : {method}"
-        )));
-    };
-
-    // Special case: SubscriptionService/WaitNotification runs the blocking wait
-    // in `spawn_blocking` (long-polling, up to the configured timeout).
-    if node.name() == SERVICE_NAME && method == METHOD_WAIT_NOTIFICATION {
-        let (channel, last) = match (
-            form.get("SubscriptionChannel")
-                .and_then(|v| v.parse::<i64>().ok()),
-            form.get("LastNotificationId")
-                .and_then(|v| v.parse::<i64>().ok()),
-        ) {
-            (Some(c), Some(l)) => (c, l),
-            _ => {
-                return error_response(WoopsaError::invalid_operation(
-                    "Missing or invalid SubscriptionChannel/LastNotificationId",
-                ));
-            }
-        };
-        let engine = Arc::clone(&state.subscription);
-        let result =
-            tokio::task::spawn_blocking(move || engine.wait_notification_blocking(channel, last))
-                .await;
-        return match result {
-            // WaitNotification returns a JsonData WoopsaValue: wrap the raw
-            // array in the standard value envelope, like any other invoke.
-            Ok(Ok(json)) => match WoopsaValue::from_json_value(json) {
-                Ok(v) => json_response(value_result(&v)),
-                Err(e) => error_response(e),
-            },
-            Ok(Err(e)) => error_response(e),
-            Err(e) => error_response(WoopsaError::other(format!(
-                "WaitNotification task failed: {e}"
-            ))),
-        };
-    }
-
-    // Generic invoke: bind every declared argument by name from the form.
-    let mut arguments = HashMap::new();
-    for arg in &meta.argument_infos {
-        let Some(text) = form.get(&arg.name) else {
-            return error_response(WoopsaError::invalid_operation(format!(
-                "Missing argument {} for method {method}",
-                arg.name
-            )));
-        };
-        let value = match WoopsaValue::new_checked(text, arg.value_type) {
-            Ok(v) => v,
-            Err(e) => return error_response(e),
-        };
-        arguments.insert(arg.name.clone(), value);
-    }
-    if form.len() != meta.argument_infos.len() {
-        return error_response(WoopsaError::invalid_operation(format!(
-            "Wrong argument count for method {method}"
-        )));
-    }
-
-    // Methods are synchronous user code and may block (MultiRequest can embed a
-    // WaitNotification): keep them off the async workers.
-    let method = method.to_string();
-    let result = tokio::task::spawn_blocking(move || node.invoke_method(&method, &arguments)).await;
-    let result = match result {
-        Ok(result) => result,
-        Err(e) => return error_response(WoopsaError::other(format!("Invoke failed: {e}"))),
-    };
-    match result {
-        Ok(result) => {
-            if result.value_type() == WoopsaValueType::Null {
-                // void methods: the C# server replies with the literal `null`.
-                json_response(Value::Null)
-            } else {
-                json_response(value_result(&result))
-            }
-        }
-        Err(e) => error_response(e),
-    }
+    // Methods are synchronous user code and may block (WaitNotification does so
+    // by design): keep them off the async workers.
+    let invoked = tokio::task::spawn_blocking(move || {
+        guarded(|| handle_invoke(&state.root, &path, &arguments))
+    })
+    .await;
+    verb_response(
+        invoked.unwrap_or_else(|e| Err(WoopsaError::other(format!("Invoke failed: {e}")))),
+    )
 }
 
 #[cfg(test)]
@@ -288,7 +256,10 @@ mod tests {
     #[test]
     fn form_parser_decodes_urlencoded() {
         let form = parse_form(b"value=24.2&name=Geneva%20City");
-        assert_eq!(form.get("value").map(String::as_str), Some("24.2"));
-        assert_eq!(form.get("name").map(String::as_str), Some("Geneva City"));
+        assert_eq!(form.get("value").and_then(Value::as_str), Some("24.2"));
+        assert_eq!(
+            form.get("name").and_then(Value::as_str),
+            Some("Geneva City")
+        );
     }
 }

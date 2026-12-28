@@ -56,7 +56,7 @@ root.add_item(Arc::new(device));
 
 ```toml
 [dependencies]
-woopsa = { version = "0.2", features = ["server"] }
+woopsa = { version = "0.3", features = ["server"] }
 ```
 
 ```rust,no_run
@@ -98,11 +98,10 @@ println!("{}", temperature.as_text());
 
 - **Verbs**: `meta`, `read`, `write`, `invoke` (`GET`/`POST`, form-urlencoded
   bodies, `Cache-Control: no-cache, no-store` responses)
-- **Value types**: all ten (`Null` … `ResourceUrl`), quoted/raw JSON encoding
-  exactly matching the C# reference (`WoopsaFormat.cs`)
+- **Value types**: all ten (`Null` … `ResourceUrl`), encoded as specified
 - **Errors**: `WoopsaNotFoundException` → HTTP 404,
   `WoopsaInvalidOperationException` → HTTP 400, `WoopsaException` → HTTP 500,
-  JSON body `{"Error":true,"Message":…,"Type":…}`
+  JSON body `{"Error":true,"Message":…,"Type":…}`, message in the status line
 - **SubscriptionService**: channels, subscriptions with monitor/publish
   intervals, immediate initial-value notification, notification-id
   acknowledge (`LastNotificationId`, `0` acknowledges overflow), queue
@@ -111,9 +110,10 @@ println!("{}", temperature.as_text());
 
 ## Interoperability
 
-The wire format is byte-compatible with the C# and JavaScript reference
-implementations (field order, envelope shapes, notification batches). The
-regression tests assert the exact JSON layout of the reference.
+`tests/conformance/spec_v1_2_1.rs` checks the specification clause by clause.
+The crate exchanges data with the C# and JavaScript reference implementations;
+the few places where a reference deviates from the specification are listed in
+[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 ## Roadmap
 

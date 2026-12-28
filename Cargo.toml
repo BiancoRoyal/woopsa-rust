@@ -1,6 +1,6 @@
 [package]
 name = "woopsa"
-version = "0.2.1"
+version = "0.3.0"
 authors = ["Klaus Landsdorf (biancode)"]
 edition = "2024"
 rust-version = "1.85"
@@ -15,7 +15,7 @@ readme = "README.md"
 
 [features]
 default = []
-server = ["dep:axum", "dep:tokio", "dep:serde_json", "dep:form_urlencoded"]
+server = ["dep:axum", "dep:hyper", "dep:http-body-util", "dep:tokio", "dep:serde_json", "dep:form_urlencoded"]
 client = ["dep:reqwest", "dep:tokio", "dep:serde_json", "dep:form_urlencoded"]
 
 [dependencies]
@@ -25,6 +25,8 @@ thiserror = "2"
 
 # server
 axum = { version = "0.8", optional = true }
+hyper = { version = "1", optional = true, features = ["http1"] }
+http-body-util = { version = "0.1", optional = true }
 tokio = { version = "1", optional = true, features = ["rt", "rt-multi-thread", "time", "sync", "macros", "net"] }
 serde_json = { version = "1", optional = true, features = ["preserve_order"] }
 form_urlencoded = { version = "1", optional = true }
@@ -35,7 +37,7 @@ reqwest = { version = "0.12", optional = true, features = ["json"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-reqwest = "0.12"
+reqwest = { version = "0.12", features = ["json"] }
 
 [[example]]
 name = "weather_station"
@@ -46,6 +48,11 @@ required-features = ["server"]
 name = "interop_check"
 path = "examples/interop_check.rs"
 required-features = ["server", "client"]
+
+[[bin]]
+name = "woopsa-ctt"
+path = "src/bin/ctt.rs"
+required-features = ["client"]
 
 [[test]]
 name = "server_integration"
@@ -65,4 +72,9 @@ required-features = ["server"]
 [[test]]
 name = "data_flow"
 path = "tests/data_flow.rs"
+required-features = ["server", "client"]
+
+[[test]]
+name = "spec_v1_2_1"
+path = "tests/conformance/spec_v1_2_1.rs"
 required-features = ["server", "client"]
