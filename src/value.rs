@@ -339,16 +339,21 @@ mod tests {
         assert_eq!(WoopsaValueType::Real.as_str(), "Real");
         assert_eq!(WoopsaValueType::WoopsaLink.as_str(), "WoopsaLink");
         assert_eq!(
+            WoopsaValueType::from_wire_name("Logical").unwrap(),
+            WoopsaValueType::Logical
+        );
+        assert!(WoopsaValueType::from_wire_name("logical").is_err());
+    }
+
+    #[cfg(any(feature = "server", feature = "client"))]
+    #[test]
+    fn json_values_round_trip() {
+        assert_eq!(
             WoopsaValue::from_json_value(serde_json::json!({"a": 1}))
                 .unwrap()
                 .value_type(),
             WoopsaValueType::JsonData
         );
-        assert_eq!(
-            WoopsaValueType::from_wire_name("Logical").unwrap(),
-            WoopsaValueType::Logical
-        );
-        assert!(WoopsaValueType::from_wire_name("logical").is_err());
     }
 
     #[test]
