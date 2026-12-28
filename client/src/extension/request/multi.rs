@@ -1,3 +1,0 @@
-struct MultiRequest;
-
-impl MultiRequest {}
