@@ -13,14 +13,16 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::Router;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{RequestExt, Router};
+use http_body_util::{BodyExt, LengthLimitError};
 use hyper::ext::ReasonPhrase;
 use serde_json::Value;
 
@@ -141,12 +143,59 @@ struct Form(HashMap<String, Value>);
 impl<S: Send + Sync> FromRequest<S> for Form {
     type Rejection = Response;
 
-    async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
-        Bytes::from_request(request, state)
+    async fn from_request(request: Request, _state: &S) -> Result<Self, Response> {
+        read_body(request.into_limited_body())
             .await
             .map(|body| Form(parse_form(&body)))
-            .map_err(|e| error_response(WoopsaError::invalid_operation(e.body_text())))
+            .map_err(error_response)
     }
+}
+
+/// How long the rest of an oversized request is read before answering.
+const MAX_DISCARD_TIME: Duration = Duration::from_secs(10);
+
+async fn read_body(mut body: Body) -> Result<Vec<u8>, WoopsaError> {
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => bytes.extend_from_slice(frame.data_ref().map_or(&[], |data| data)),
+            Err(error) if exceeds_limit(&error) => {
+                drop(bytes);
+                // Closing while the client still sends would reset the
+                // connection, and the client would never see the error.
+                let _ = tokio::time::timeout(MAX_DISCARD_TIME, discard(body)).await;
+                return Err(WoopsaError::invalid_operation("Request body too large"));
+            }
+            Err(error) => {
+                return Err(WoopsaError::invalid_operation(format!(
+                    "Request body unreadable: {error}"
+                )));
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// Reads the rest of a body that exceeds its limit without keeping it.
+async fn discard(mut body: Body) {
+    while let Some(frame) = body.frame().await {
+        if frame.is_err_and(|error| !exceeds_limit(&error)) {
+            return;
+        }
+        // Lets the timeout end the loop even if data is always available.
+        tokio::task::yield_now().await;
+    }
+}
+
+fn exceeds_limit(error: &axum::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(error) = source {
+        if error.is::<LengthLimitError>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
 
 fn parse_form(body: &[u8]) -> HashMap<String, Value> {

@@ -662,6 +662,21 @@ mod error_handling {
         assert_error(&get(&base, "/nope").await, 404, "WoopsaNotFoundException");
     }
 
+    /// A client that sends its whole request before it reads must receive the
+    /// error too; closing early would reset the connection instead.
+    #[tokio::test]
+    async fn oversized_requests_are_answered_after_reading_them() {
+        let base = serve().await;
+        let length = 32 * 1024 * 1024;
+        let head = format!(
+            "POST /woopsa/write/Types/Text HTTP/1.1\r\nHost: x\r\n\
+             Content-Length: {length}\r\nConnection: close\r\n\r\n"
+        );
+        let response = raw(&base, &(head + &"x".repeat(length))).await;
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        assert!(response.contains(r#""Error":true"#), "{response}");
+    }
+
     /// "The HTTP status text should contain a detailed description of the
     /// problem." — which must not allow injecting headers.
     #[tokio::test]
