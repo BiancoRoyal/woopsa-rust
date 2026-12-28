@@ -65,35 +65,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Struct-backed read/write properties via accessor closures.
     let r = Arc::clone(&station);
+    let w = Arc::clone(&station);
     weather.add_property(
         "IsRaining",
         WoopsaValueType::Logical,
         Box::new(move || r.lock().unwrap().is_raining.into()),
-        Box::new(Ok),
+        Box::new(move |v| {
+            w.lock().unwrap().is_raining = v.as_logical()?;
+            Ok(v)
+        }),
     );
 
     let r = Arc::clone(&station);
+    let w = Arc::clone(&station);
     weather.add_property(
         "Altitude",
         WoopsaValueType::Integer,
         Box::new(move || r.lock().unwrap().altitude.into()),
-        Box::new(Ok),
+        Box::new(move |v| {
+            w.lock().unwrap().altitude = v.as_i64()?;
+            Ok(v)
+        }),
     );
 
     let r = Arc::clone(&station);
+    let w = Arc::clone(&station);
     weather.add_property(
         "Sensitivity",
         WoopsaValueType::Real,
         Box::new(move || r.lock().unwrap().sensitivity.into()),
-        Box::new(Ok),
+        Box::new(move |v| {
+            w.lock().unwrap().sensitivity = v.as_f64()?;
+            Ok(v)
+        }),
     );
 
     let r = Arc::clone(&station);
+    let w = Arc::clone(&station);
     weather.add_property(
         "City",
         WoopsaValueType::Text,
         Box::new(move || r.lock().unwrap().city.clone().into()),
-        Box::new(Ok),
+        Box::new(move |v| {
+            w.lock().unwrap().city = v.as_text().to_string();
+            Ok(v)
+        }),
     );
 
     // Nested object: the thermostat.

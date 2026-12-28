@@ -1,6 +1,6 @@
 [package]
 name = "woopsa"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["Klaus Landsdorf (biancode)"]
 edition = "2024"
 rust-version = "1.85"
@@ -46,6 +46,11 @@ required-features = ["server"]
 name = "interop_check"
 path = "examples/interop_check.rs"
 required-features = ["server", "client"]
+
+[[bin]]
+name = "woopsa-ctt"
+path = "src/bin/ctt.rs"
+required-features = ["client"]
 
 [[test]]
 name = "server_integration"

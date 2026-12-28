@@ -249,9 +249,16 @@ fn arg_text(args: &HashMap<String, WoopsaValue>, name: &str) -> Result<String, W
 }
 
 fn arg_duration(args: &HashMap<String, WoopsaValue>, name: &str) -> Result<Duration, WoopsaError> {
-    args.get(name)
+    let seconds = args
+        .get(name)
         .ok_or_else(|| WoopsaError::invalid_operation(format!("Missing argument {name}")))?
-        .as_duration()
+        .as_time_span_seconds()?;
+    if seconds < 0.0 {
+        return Err(WoopsaError::invalid_operation(format!(
+            "Negative interval {name}: {seconds}s"
+        )));
+    }
+    Ok(Duration::from_secs_f64(seconds))
 }
 
 impl SubscriptionService {

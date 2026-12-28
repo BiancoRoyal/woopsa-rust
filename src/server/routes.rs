@@ -44,9 +44,14 @@ pub fn router(state: Arc<WoopsaServerState>) -> Router {
             "/{prefix}/meta/{*path}",
             get(meta_route).with_state(Arc::clone(&state)),
         )
-        // … and the root meta on the bare prefix.
+        // … the root meta on the bare prefix, and tolerated trailing slash
+        // (the C# server treats `meta/` as the root, so we accept it too).
         .route(
             "/{prefix}/meta",
+            get(meta_root).with_state(Arc::clone(&state)),
+        )
+        .route(
+            "/{prefix}/meta/",
             get(meta_root).with_state(Arc::clone(&state)),
         )
         .route(

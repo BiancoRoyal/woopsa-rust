@@ -241,14 +241,29 @@ impl WoopsaValue {
     }
 
     /// Typed access: time span as [`std::time::Duration`].
+    ///
+    /// Negative time spans are invalid inputs for a [`std::time::Duration`];
+    /// use [`WoopsaValue::as_time_span_seconds`] when the sign matters.
     pub fn as_duration(&self) -> Result<std::time::Duration, WoopsaError> {
-        let seconds = self.as_f64()?;
+        let seconds = self.as_time_span_seconds()?;
         if seconds < 0.0 {
             return Err(WoopsaError::invalid_operation(format!(
                 "Negative TimeSpan is not representable as std::time::Duration: {seconds}"
             )));
         }
         Ok(std::time::Duration::from_secs_f64(seconds))
+    }
+
+    /// Typed access: time span as signed seconds (the wire semantics —
+    /// the specification allows negative time spans).
+    pub fn as_time_span_seconds(&self) -> Result<f64, WoopsaError> {
+        match self.value_type {
+            WoopsaValueType::TimeSpan => self
+                .as_text
+                .parse()
+                .map_err(|_| WoopsaError::cast(self.value_type, &self.as_text)),
+            other => Err(WoopsaError::wrong_type(other, WoopsaValueType::TimeSpan)),
+        }
     }
 
     /// Parsed JSON for JsonData values.
@@ -406,5 +421,10 @@ mod tests {
     fn duration_negatives_rejected() {
         let v = WoopsaValue::new_unchecked("-5", WoopsaValueType::TimeSpan);
         assert!(v.as_duration().is_err());
+        // signed accessor keeps the wire semantics (spec allows negatives)
+        assert_eq!(v.as_time_span_seconds().unwrap(), -5.0);
+        // outside TimeSpan type
+        let v: WoopsaValue = 3.into();
+        assert!(v.as_time_span_seconds().is_err());
     }
 }

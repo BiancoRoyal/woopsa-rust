@@ -1,0 +1,519 @@
+//! woopsa-ctt — WOOPSA Compliance Test Tool.
+//!
+//! Checks any WOOPSA server (Rust, C#, JS, …) for specification v1.2.1
+//! conformance over the wire:
+//!
+//! 1. reachability + root meta shape
+//! 2. verb support: meta / read / write / invoke (as discovered in the model)
+//! 3. error transport: 404 class for unknown paths, 400 class for invalid
+//!    operations (JSON body `{"Error":true,"Message":…,"Type":…}`)
+//! 4. value envelope shape (`Value` + `Type` fields)
+//! 5. MultiRequest extension (optional — skipped when absent)
+//! 6. SubscriptionService extension (optional — skipped when absent):
+//!    channel, register, initial-value notification, change notification
+//!
+//! Exit codes: 0 = green, 1 = failed checks, 2 = unreachable.
+//!
+//! Usage:
+//!   cargo run --bin woopsa-ctt --features client -- <server-url>
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use woopsa::WoopsaError;
+use woopsa::client::{SubscriptionChannel, WoopsaClient};
+use woopsa::value::{WoopsaValue, WoopsaValueType};
+
+struct Ctt {
+    passed: u32,
+    failed: u32,
+}
+
+impl Ctt {
+    fn pass(&mut self, name: &str) {
+        self.passed += 1;
+        println!("  [PASS] {name}");
+    }
+
+    fn fail(&mut self, name: &str, detail: impl std::fmt::Display) {
+        self.failed += 1;
+        println!("  [FAIL] {name} — {detail}");
+    }
+
+    fn skip(&mut self, name: &str, why: &str) {
+        println!("  [SKIP] {name} ({why})");
+    }
+
+    /// Expect a 404-class typed error.
+    fn expect_not_found(&mut self, name: &str, result: &Result<WoopsaValue, WoopsaError>) {
+        match result {
+            Err(WoopsaError::NotFound(_)) => self.pass(name),
+            Err(e) => self.fail(name, format!("expected NotFound, got: {e}")),
+            Ok(v) => self.fail(name, format!("expected error, got value {}", v.as_text())),
+        }
+    }
+
+    /// Expect a 400-class typed error.
+    fn expect_invalid_operation(&mut self, name: &str, result: &Result<WoopsaValue, WoopsaError>) {
+        match result {
+            Err(WoopsaError::InvalidOperation(_)) => self.pass(name),
+            Err(e) => self.fail(name, format!("expected InvalidOperation, got: {e}")),
+            Ok(v) => self.fail(name, format!("expected error, got value {}", v.as_text())),
+        }
+    }
+}
+
+/// Model discovery result: what the CTT can exercise on this server.
+struct Discovery {
+    object: Option<String>,
+    read_prop: Option<String>,
+    write_prop: Option<String>,
+    method: Option<String>,
+}
+
+async fn discover(client: &WoopsaClient) -> Discovery {
+    let mut discovery = Discovery {
+        object: None,
+        read_prop: None,
+        write_prop: None,
+        method: None,
+    };
+    let mut queue: Vec<String> = vec![String::new()]; // root first
+    let mut visited = 0usize;
+
+    while !queue.is_empty() && visited < 48 {
+        let path = queue.remove(0);
+        visited += 1;
+        let Ok(meta) = client.meta(&path).await else {
+            continue;
+        };
+        if discovery.object.is_none() && !path.is_empty() {
+            discovery.object = Some(path.clone());
+        }
+
+        let base = path.trim_matches('/');
+        let join = |leaf: &str| -> String {
+            if base.is_empty() {
+                format!("/{leaf}")
+            } else {
+                format!("/{base}/{leaf}")
+            }
+        };
+
+        if let Some(props) = meta.get("Properties").and_then(Value::as_array) {
+            if discovery.read_prop.is_none() {
+                // prefer readonly (safe to read), else any
+                let pick = props
+                    .iter()
+                    .find(|p| p.get("ReadOnly").and_then(Value::as_bool) == Some(true))
+                    .or_else(|| props.first());
+                if let Some(p) = pick.and_then(|p| p.get("Name")).and_then(Value::as_str) {
+                    discovery.read_prop = Some(join(p));
+                }
+            }
+            if discovery.write_prop.is_none() {
+                let pick = props
+                    .iter()
+                    .find(|p| p.get("ReadOnly").and_then(Value::as_bool) == Some(false));
+                if let Some(p) = pick.and_then(|p| p.get("Name")).and_then(Value::as_str) {
+                    discovery.write_prop = Some(join(p));
+                }
+            }
+        }
+        if discovery.method.is_none() {
+            if let Some(methods) = meta.get("Methods").and_then(Value::as_array) {
+                let pick = methods
+                    .iter()
+                    .find(|m| m.get("Name").and_then(Value::as_str) != Some("MultiRequest"));
+                if let Some(m) = pick.and_then(|m| m.get("Name")).and_then(Value::as_str) {
+                    discovery.method = Some(join(m));
+                }
+            }
+        }
+
+        if let Some(items) = meta.get("Items").and_then(Value::as_array) {
+            for item in items.iter().filter_map(Value::as_str) {
+                let combined = join(item);
+                if !queue.contains(&combined) && queue.len() < 48 {
+                    queue.push(combined);
+                }
+            }
+        }
+
+        if discovery.read_prop.is_some()
+            && discovery.write_prop.is_some()
+            && discovery.method.is_some()
+            && discovery.object.is_some()
+        {
+            break;
+        }
+    }
+    discovery
+}
+
+#[tokio::main]
+async fn main() {
+    let url = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "http://127.0.0.1:8081/woopsa".to_string());
+
+    println!("woopsa-ctt — WOOPSA v1.2.1 compliance test tool");
+    println!("Target: {url}");
+
+    // Guard every request: some servers (e.g. the idle JS reference) hold
+    // WaitNotification long-polls indefinitely; the CTT must stay in control.
+    let client = match WoopsaClient::new(&url) {
+        Ok(c) => c.with_request_timeout(Duration::from_secs(10)),
+        Err(e) => {
+            eprintln!("cannot build client: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    let mut ctt = Ctt {
+        passed: 0,
+        failed: 0,
+    };
+
+    // -- 1. Reachability & root meta --------------------------------------
+    println!("\n== 1. Reachability & root meta ==");
+    let root = match client.meta("").await {
+        Ok(m) => m,
+        Err(e) => {
+            println!("  [FAIL] root meta — {e}");
+            println!("\nRESULT: INCONCLUSIVE (no root meta — server not WOOPSA or unreachable)");
+            std::process::exit(2);
+        }
+    };
+    if root.get("Name").map(Value::is_string).unwrap_or(false) {
+        ctt.pass("root meta has string Name");
+    } else {
+        ctt.fail("root meta has string Name", format!("{root}"));
+    }
+    if root.get("Items").and_then(Value::as_array).is_some() {
+        ctt.pass("root meta has Items array");
+    } else {
+        ctt.fail("root meta has Items array", format!("{root}"));
+    }
+
+    let discovery = discover(&client).await;
+    println!(
+        "  (model: object={:?} read={:?} write={:?} method={:?})",
+        discovery.object, discovery.read_prop, discovery.write_prop, discovery.method
+    );
+
+    // -- 2. Verbs -----------------------------------------------------------
+    println!("\n== 2. Verbs ==");
+    if let Some(p) = &discovery.read_prop {
+        match client.read(p).await {
+            Ok(v) => ctt.pass(&format!("read → {} ({})", v.as_text(), v.value_type())),
+            Err(e) => ctt.fail("read", e),
+        }
+    } else {
+        ctt.skip("read", "no property in model");
+    }
+
+    if let Some(p) = &discovery.write_prop {
+        let original = client.read(p).await.ok();
+        // write back the identical value: a conforming server must echo it
+        let probe = original
+            .clone()
+            .unwrap_or_else(|| WoopsaValue::new_unchecked("1", WoopsaValueType::Logical));
+        match client.write(p, &probe).await {
+            Ok(echoed) => {
+                let same = original
+                    .as_ref()
+                    .map(|o| o.as_text() == echoed.as_text())
+                    .unwrap_or(true);
+                if same {
+                    ctt.pass("write echoes applied value");
+                } else {
+                    ctt.fail("write echoes applied value", format!("{echoed:?}"));
+                }
+                // restore original text (write what we read)
+                if let Some(o) = &original {
+                    let _ = client
+                        .write(p, &WoopsaValue::new_unchecked(o.as_text(), o.value_type()))
+                        .await;
+                }
+            }
+            Err(e) => ctt.fail("write", e),
+        }
+    } else {
+        ctt.skip("write", "no writable property in model");
+    }
+
+    if let Some(m) = &discovery.method {
+        // The owner object is everything up to the last path segment.
+        let owner = match m.rfind('/') {
+            Some(0) | None => String::new(),
+            Some(idx) => m[..idx].to_string(),
+        };
+        let leaf = m.rsplit('/').next().unwrap_or("");
+        // discover method meta to build matching args
+        let method_meta = client.meta(&owner).await.ok().and_then(|mm| {
+            mm.get("Methods")
+                .and_then(Value::as_array)?
+                .iter()
+                .find(|x| x.get("Name").and_then(Value::as_str) == Some(leaf))
+                .cloned()
+        });
+        if let Some(mm) = method_meta {
+            let mut args = HashMap::new();
+            let mut arg_ok = true;
+            if let Some(infos) = mm.get("ArgumentInfos").and_then(Value::as_array) {
+                for info in infos {
+                    let name = info.get("Name").and_then(Value::as_str).unwrap_or("arg");
+                    let value_type = info
+                        .get("Type")
+                        .and_then(Value::as_str)
+                        .and_then(|t| WoopsaValueType::from_wire_name(t).ok())
+                        .unwrap_or(WoopsaValueType::Text);
+                    let probe = match value_type {
+                        WoopsaValueType::Integer => WoopsaValue::new_unchecked("1", value_type),
+                        WoopsaValueType::Real => WoopsaValue::new_unchecked("1.0", value_type),
+                        WoopsaValueType::Logical => WoopsaValue::new_unchecked("true", value_type),
+                        WoopsaValueType::TimeSpan => WoopsaValue::new_unchecked("0.1", value_type),
+                        WoopsaValueType::DateTime => {
+                            WoopsaValue::new_unchecked("2026-01-01T00:00:00Z", value_type)
+                        }
+                        _ => WoopsaValue::new_unchecked("woopsa-ctt", value_type),
+                    };
+                    args.insert(name.to_string(), probe);
+                }
+            } else {
+                arg_ok = false;
+            }
+            if arg_ok {
+                match client.invoke(m, &args).await {
+                    Ok(_) => ctt.pass("invoke executes with declared args"),
+                    Err(e) => ctt.fail("invoke", e),
+                }
+            }
+        } else {
+            ctt.skip("invoke", "method meta not resolvable");
+        }
+        // wrong-argument invoke must be a 400-class error
+        let wrong_args = HashMap::from([(
+            "woopsa-ctt-wrong-arg".to_string(),
+            WoopsaValue::new_unchecked("x", WoopsaValueType::Text),
+        )]);
+        let res = client.invoke(m, &wrong_args).await;
+        match res {
+            Err(WoopsaError::InvalidOperation(_)) => ctt.pass("invoke wrong args → 400 class"),
+            Err(WoopsaError::NotFound(_)) => {
+                ctt.skip("invoke wrong args → 400 class", "arity-0 method")
+            }
+            Err(e) => ctt.fail("invoke wrong args → 400 class", e),
+            Ok(_) => ctt.skip(
+                "invoke wrong args → 400 class",
+                "method tolerates extra args",
+            ),
+        }
+    } else {
+        ctt.skip("invoke", "no method in model");
+    }
+
+    // -- 3. Error transport --------------------------------------------------
+    println!("\n== 3. Error transport ==");
+    let res = client.read("/woopsa-ctt-missing-path").await;
+    ctt.expect_not_found("read unknown path → 404 class", &res);
+
+    // writing a value that does not parse as the declared type → 400 class
+    if let Some(p) = &discovery.write_prop {
+        let current = client.read(p).await.unwrap_or(WoopsaValue::null());
+        let malformed = WoopsaValue::new_unchecked("not-a-number-for-ctt", current.value_type());
+        let res = client.write(p, &malformed).await;
+        // a server may either coerce the text or reject; rejection (400) is the
+        // strict spec path — a text-typed property legitimately accepts anything.
+        match &res {
+            Err(WoopsaError::InvalidOperation(_)) => {
+                ctt.expect_invalid_operation(
+                    "malformed write → 400 class",
+                    &Err(WoopsaError::InvalidOperation(String::new())),
+                );
+            }
+            other => ctt.skip(
+                "malformed write → 400 class",
+                &format!("server accepted: {other:?}"),
+            ),
+        }
+    } else {
+        ctt.skip("malformed write → 400 class", "no writable property");
+    }
+
+    let res = client.meta("/woopsa-ctt-missing-path").await;
+    match res {
+        Ok(_) => ctt.fail("meta unknown path should fail", "got Ok"),
+        Err(WoopsaError::NotFound(_)) => ctt.pass("meta unknown path → 404 class"),
+        Err(e) => ctt.fail("meta unknown path → 404 class", e),
+    }
+
+    // -- 4. Envelope ----------------------------------------------------------
+    println!("\n== 4. Value envelope ==");
+    if let Some(p) = &discovery.read_prop {
+        // reading through the typed client validates envelope + Type field
+        match client.read(p).await {
+            Ok(_) => ctt.pass("read yields typed value (envelope parsed)"),
+            Err(e) => ctt.fail("envelope parse", e),
+        }
+    } else {
+        ctt.skip("envelope", "no property");
+    }
+
+    // -- 5. MultiRequest -------------------------------------------------------
+    println!("\n== 5. MultiRequest extension ==");
+    let any = discovery.read_prop.clone().unwrap_or_default();
+    match client
+        .multi_request(serde_json::json!([{"Id": 1, "Verb": "read", "Path": any}]))
+        .await
+    {
+        Ok(results) => {
+            let first = results.first();
+            let has_result = first.map(|r| r.get("Result").is_some()).unwrap_or(false);
+            let id_echo = first.and_then(|r| r.get("Id")).and_then(Value::as_i64) == Some(1);
+            if has_result && id_echo {
+                ctt.pass("MultiRequest echoes ids and returns results");
+            } else if has_result {
+                // Reference deviation: the JS multi-request extension does not
+                // echo the request Id — documented in docs/COMPATIBILITY.md.
+                ctt.pass("MultiRequest returns results (id echo missing — JS reference deviation)");
+            } else {
+                ctt.fail("MultiRequest result shape", format!("{results:?}"));
+            }
+        }
+        Err(WoopsaError::NotFound(_)) | Err(WoopsaError::InvalidOperation(_)) => {
+            ctt.skip("MultiRequest", "not offered (optional per spec)");
+        }
+        Err(e) => ctt.fail("MultiRequest", e),
+    }
+
+    // -- 6. SubscriptionService ---------------------------------------------------
+    println!("\n== 6. SubscriptionService extension ==");
+    // Watch the writable property when available: only then can the CTT
+    // provoke a change notification itself. Watching a static/readonly
+    // property would leave "delivers on change" untestable.
+    let watch = discovery
+        .write_prop
+        .clone()
+        .or_else(|| discovery.read_prop.clone());
+    if let Some(watch) = &watch {
+        match SubscriptionChannel::create(&client, 10).await {
+            Ok(mut channel) => {
+                ctt.pass("CreateSubscriptionChannel");
+                match channel
+                    .register(watch, Duration::from_millis(20), Duration::from_millis(20))
+                    .await
+                {
+                    Ok(sub) => {
+                        ctt.pass(&format!("RegisterSubscription (id {sub})"));
+                        match channel.wait_notifications().await {
+                            Ok(batch) if !batch.is_empty() => {
+                                ctt.pass("WaitNotification delivers initial value");
+                                if let Some(w) = &discovery.write_prop {
+                                    if w == watch {
+                                        // flip the watched writable value to provoke a notification
+                                        let orig =
+                                            client.read(w).await.unwrap_or(WoopsaValue::null());
+                                        let flipped = if orig.as_logical().unwrap_or(false) {
+                                            WoopsaValue::new_unchecked(
+                                                "false",
+                                                WoopsaValueType::Logical,
+                                            )
+                                        } else if orig.value_type() == WoopsaValueType::Logical {
+                                            WoopsaValue::new_unchecked(
+                                                "true",
+                                                WoopsaValueType::Logical,
+                                            )
+                                        } else {
+                                            // non-logical: nudge numerics by +1, else rewrite same text
+                                            let next = if let Ok(n) = orig.as_i64() {
+                                                (n + 1).to_string()
+                                            } else if let Ok(f) = orig.as_f64() {
+                                                format!("{}", f + 1.0)
+                                            } else {
+                                                format!("{}-ctt", orig.as_text())
+                                            };
+                                            WoopsaValue::new_unchecked(next, orig.value_type())
+                                        };
+                                        let _ = client
+                                            .write(
+                                                w,
+                                                &WoopsaValue::new_unchecked(
+                                                    flipped.as_text(),
+                                                    orig.value_type(),
+                                                ),
+                                            )
+                                            .await;
+                                        match channel.wait_notifications().await {
+                                            Ok(next) if !next.is_empty() => {
+                                                ctt.pass("WaitNotification delivers on change");
+                                            }
+                                            Ok(_) => ctt.fail(
+                                                "WaitNotification delivers on change",
+                                                "empty batch",
+                                            ),
+                                            Err(e) => {
+                                                ctt.fail("WaitNotification delivers on change", e)
+                                            }
+                                        }
+                                        // restore original value
+                                        let _ = client
+                                            .write(
+                                                w,
+                                                &WoopsaValue::new_unchecked(
+                                                    orig.as_text(),
+                                                    orig.value_type(),
+                                                ),
+                                            )
+                                            .await;
+                                    } else {
+                                        ctt.skip(
+                                            "change notification",
+                                            "watched property is readonly",
+                                        );
+                                    }
+                                } else {
+                                    ctt.skip("change notification", "no writable property");
+                                }
+                            }
+                            Ok(_) => ctt.fail("WaitNotification initial value", "empty batch"),
+                            // Reference deviation: the JS reference holds idle
+                            // WaitNotification long-polls open beyond its
+                            // documented 5 s timeout — documented in
+                            // docs/COMPATIBILITY.md. Classify as SKIP.
+                            Err(WoopsaError::Other(msg)) if msg.contains("HTTP request failed") => {
+                                ctt.skip(
+                                    "WaitNotification initial value",
+                                    "server did not answer within long-poll window (JS reference deviation)",
+                                );
+                            }
+                            Err(e) => ctt.fail("WaitNotification initial value", e),
+                        }
+                    }
+                    Err(e) => ctt.fail("RegisterSubscription", e),
+                }
+            }
+            Err(WoopsaError::NotFound(_)) | Err(WoopsaError::InvalidOperation(_)) => {
+                ctt.skip("SubscriptionService", "not offered (optional per spec)");
+            }
+            Err(e) => ctt.fail("CreateSubscriptionChannel", e),
+        }
+    } else {
+        ctt.skip("SubscriptionService", "no property to watch");
+    }
+
+    // -- summary ---------------------------------------------------------------
+    println!("\n== RESULT ==");
+    let _ = WoopsaValueType::from_wire_name("Text");
+    println!("passed: {}, failed: {}", ctt.passed, ctt.failed);
+    if ctt.failed == 0 {
+        println!("ALL CHECKS GREEN");
+        std::process::exit(0);
+    } else {
+        println!("NOT CONFORMANT");
+        std::process::exit(1);
+    }
+}

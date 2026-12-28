@@ -1,0 +1,86 @@
+# WOOPSA Compatibility Matrix
+
+Wire behaviour of the `woopsa` Rust crate compared against the two official
+reference implementations, as verified by `woopsa-ctt` and manual probing
+(2026-12-28).
+
+Legend: ✅ conformant · ◑ deviation (interoperable, documented) · ❌ not
+supported by that reference
+
+## Transport & routing
+
+| Behaviour | Rust (this crate) | C# reference | JS reference |
+|---|---|---|---|
+| `GET …/meta` (root, no trailing slash) | ✅ | ✅ | ❌ 404 |
+| `GET …/meta/` (trailing slash) | ✅ (tolerated) | ✅ | ✅ (their canonical form) |
+| Form-urlencoded POST (`write`, `invoke`) | ✅ | ✅ | ✅ |
+| `Cache-Control: no-cache, no-store` | ✅ | ✅ | not set |
+
+The Rust client tries both root-meta URL forms (`/meta`, then `/meta/`) to
+stay interoperable with all references.
+
+## Verbs & envelopes
+
+| Behaviour | Rust | C# | JS |
+|---|---|---|---|
+| Value envelope `{"Value":…,"Type":…[,"TimeStamp":…}` | ✅ | ✅ | ✅ |
+| Null serializes as `""` (empty text) | ✅ | ✅ | ✅ |
+| Number formatting | serde_json emits `25.0` for whole f64 | emits `25` | emits `25` |
+| TimeStamp fractional digits | 6 (micros) | 7 (ticks) | variable |
+| DateTime round-trip | ✅ both sides parse each other | ✅ | ✅ |
+| 404 `WoopsaNotFoundException` for unknown paths | ✅ | ✅ | ✅ |
+| 400 `WoopsaInvalidOperationException` — invalid writes/invokes | ✅ | ✅ | ✅ |
+| Malformed value write (text into Real) | ✅ 400 `WoopsaInvalidOperationException` | ◑ 500 `WoopsaException` ("Cannot typecast") | ✅ 400 |
+
+Number formatting and timestamp precision are byte-level deviations that both
+sides parse without issue — structural comparisons in this crate therefore
+compare numerically (see `examples/interop_check.rs`).
+
+## MultiRequest extension
+
+| Behaviour | Rust | C# | JS |
+|---|---|---|---|
+| Batched verbs with embedded results | ✅ | ✅ | ✅ |
+| Embedded per-request error objects (HTTP stays 200) | ✅ | ✅ | ✅ |
+| Echo of request `Id` | ✅ | ✅ | ❌ missing (result objects carry only `Result`) |
+
+The CTT accepts a missing `Id` echo as a documented JS-reference deviation —
+the spec's response schema includes `Id`, so the Rust implementation always
+echoes it.
+
+## SubscriptionService extension
+
+| Behaviour | Rust | C# | JS |
+|---|---|---|---|
+| `CreateSubscriptionChannel` / `RegisterSubscription` / `UnregisterSubscription` | ✅ | ✅ | ✅ |
+| Immediate initial-value notification on register | ✅ | ✅ | ✅ |
+| Change notifications with monotonic `Id` | ✅ | ✅ | ✅ |
+| Id range 1 … 1_000_000_000 | ✅ | ✅ | ✅ |
+| Overflow → `WoopsaNotificationsLostException`, ack via `LastNotificationId=0` | ✅ | ✅ | ✅ |
+| Channel idle sweeping (lifetime) | ✅ 20 min (configurable) | ✅ 20 min | ✅ interval cleanup |
+| `WaitNotification` answers after ≤ 5 s when idle | ✅ | ✅ | ❌ **long-poll held open** (observed >20 s despite the 5 s timeout in source) |
+
+The JS `WaitNotification` stall is a reference-implementation defect (its
+timeout callback does not complete the HTTP response). The Rust client's
+per-request timeout (`WoopsaClient::with_request_timeout`) guards against it;
+the CTT classifies the resulting transport error as SKIP (server deviation),
+not FAIL.
+
+## Authentication
+
+| Behaviour | Rust | C# | JS |
+|---|---|---|---|
+| HTTP Basic auth | planned v0.4 | ✅ (`WWWAuthenticator`, 401 + `WWW-Authenticate`) | ✅ (`basic-auth` middleware) |
+
+## Conformance summary (woopsa-ctt, 2026-12-28)
+
+| Server under test | Result |
+|---|---|
+| Rust `woopsa` server (weather_station example) | **15/15 PASS** |
+| C# reference `WoopsaDemoServer` (net10.0) | **14 PASS** + 1 documented deviation (malformed-write class) |
+| JS reference `simple-server.js` (node v24) | **12 PASS** + 2 documented deviations (id echo, wait-poll stall) |
+
+CI runs the CTT against the Rust server on every push. The C# and JS
+reference servers are exercised manually via the commands documented in
+`docs/interop-reproduction.md` (their toolchains are outside this crate's
+CI budget).
