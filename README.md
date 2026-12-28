@@ -1,74 +1,135 @@
-[![Crates.io version](https://img.shields.io/crates/v/woopsa.svg)](https://crates.io/crates/woopsa)
-[![Docs](https://docs.rs/woopsa/badge.svg)](https://docs.rs/woopsa/)
-
-
 # woopsa-rust
 
-A pure Rust library for [Woopsa](http://www.woopsa.org/).
+[![Crates.io version](https://img.shields.io/crates/v/woopsa.svg)](https://crates.io/crates/woopsa)
+[![Docs](https://docs.rs/woopsa/badge.svg)](https://docs.rs/woopsa/)
+[![CI](https://github.com/BiancoRoyal/woopsa-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/BiancoRoyal/woopsa-rust/actions/workflows/ci.yml)
 
-## Features
+A pure Rust implementation of the [WOOPSA](https://woopsa.org) protocol —
+*Web Object-Oriented Protocol for Software and Automation* — implementing
+**specification v1.2.1** completely, including the native extensions
+(SubscriptionService publish/subscribe and MultiRequest batching).
 
-<img src="./assets/Logos/PNG/Black/WoopsaLogo.png" width="320"></img>
+<img src="./assets/Logos/PNG/Black/WoopsaLogo.png" width="320">
 
-Woopsa stands for Web Object-Oriented Protocol for Software and Automation.
-It was designed with simplicity and interoperability in mind.
-The object-oriented part of the name means that data in Woopsa is hierarchical.
+WOOPSA publishes an application's object model over plain HTTP and JSON: four
+verbs (`meta`, `read`, `write`, `invoke`), ten value types, and two native
+extensions. It is fully RESTful — you can explore a WOOPSA server with your
+browser.
 
-## Install
+## The Rust answer to "but WOOPSA needs inheritance!"
 
-    cargo install woopsa
+The reference implementations model `IWoopsaElement → IWoopsaContainer →
+IWoopsaObject` with class inheritance and `Owner` back-references. On the wire,
+however, only flat JSON exists and only objects are ever instantiated. This
+crate collapses that hierarchy into **one trait** — no inheritance, no
+parent pointers; paths resolve top-down from the root:
+
+```rust
+use woopsa::object::WoopsaObject;
+use woopsa::value::{WoopsaValue, WoopsaValueType};
+use std::sync::{Arc, Mutex};
+
+let counter = Arc::new(Mutex::new(0i64));
+let read = Arc::clone(&counter);
+let write = Arc::clone(&counter);
+
+let mut root = WoopsaObject::root();
+let mut device = WoopsaObject::new("MyDevice");
+device.add_property(
+    "Count",
+    WoopsaValueType::Integer,
+    Box::new(move || (*read.lock().unwrap()).into()),
+    Box::new(move |v| { *write.lock().unwrap() = v.as_i64()?; Ok(v) }),
+);
+root.add_item(Arc::new(device));
+```
+
+## Feature flags
+
+| Feature  | Default | Brings                              |
+|----------|---------|-------------------------------------|
+| `server` | off     | axum-based WOOPSA server, subscriptions, multi-request |
+| `client` | off     | reqwest-based async client          |
+| —        | ✓       | protocol core: types, values, paths, links, JSON envelopes |
+
+## Quickstart (server)
+
+```toml
+[dependencies]
+woopsa = { version = "0.2", features = ["server"] }
+```
+
+```rust,no_run
+use woopsa::object::WoopsaObject;
+use woopsa::server::{build_router, SubscriptionConfig};
+
+# async fn go() -> Result<(), Box<dyn std::error::Error>> {
+let mut root = WoopsaObject::root();
+// … build your tree …
+let (state, router) = build_router(root, SubscriptionConfig::default(), true, true);
+let listener = tokio::net::TcpListener::bind("0.0.0.0:8081").await?;
+axum::serve(listener, router).await?;
+# Ok(())
+# }
+```
+
+Try the full example (a weather station, mirroring the C# demo):
+`cargo run --example weather_station --features server` — then open:
+
+- `http://localhost:8081/woopsa/meta` — the object structure
+- `http://localhost:8081/woopsa/read/WeatherStation/Temperature`
+- `http://localhost:8081/woopsa/write/WeatherStation/Thermostat/SetPoint` (POST)
+- `http://localhost:8081/woopsa/invoke/MultiRequest` (POST, batched verbs)
+
+## Quickstart (client)
+
+```rust
+use woopsa::client::WoopsaClient;
+
+# async fn go() -> Result<(), woopsa::WoopsaError> {
+let client = WoopsaClient::new("http://localhost:8081/woopsa")?;
+let temperature = client.read("WeatherStation/Temperature").await?;
+println!("{}", temperature.as_text());
+# Ok(())
+# }
+```
+
+## Protocol coverage
+
+- **Verbs**: `meta`, `read`, `write`, `invoke` (`GET`/`POST`, form-urlencoded
+  bodies, `Cache-Control: no-cache, no-store` responses)
+- **Value types**: all ten (`Null` … `ResourceUrl`), quoted/raw JSON encoding
+  exactly matching the C# reference (`WoopsaFormat.cs`)
+- **Errors**: `WoopsaNotFoundException` → HTTP 404,
+  `WoopsaInvalidOperationException` → HTTP 400, `WoopsaException` → HTTP 500,
+  JSON body `{"Error":true,"Message":…,"Type":…}`
+- **SubscriptionService**: channels, subscriptions with monitor/publish
+  intervals, immediate initial-value notification, notification-id
+  acknowledge (`LastNotificationId`, `0` acknowledges overflow), queue
+  overflow reporting (`WoopsaNotificationsLostException`), channel lifetime
+- **MultiRequest**: batched verbs with per-request embedded results and errors
+
+## Interoperability
+
+The wire format is byte-compatible with the C# and JavaScript reference
+implementations (field order, envelope shapes, notification batches). The
+regression tests assert the exact JSON layout of the reference.
+
+## Roadmap
+
+- 0.3: `woopsa-derive` macro (expose structs at compile time), blocking client,
+  CTT (compliance test tooling), optional TLS/basic-auth layer
 
 ## Contributing
 
-Let's work together - send us your [GitHub][2] pull request!
-
-### TODO
-
-* tests (TDD)
-* compliance tests
-* protocol stack
-* server
-* client
-* documentation
-* website
-* examples
-    * server
-    * client
-* automated release process CI/CD
+Pull requests welcome — run `cargo fmt`, `cargo clippy --all-features
+--all-targets -- -D warnings` and `cargo test --all-features` before
+submitting.
 
 ## Authors
-[Klaus Landsdorf][1]
+
+[Klaus Landsdorf (biancode)](https://github.com/biancode)
 
 ## License
-The code is licenced under [MPL-2.0](https://opensource.org/licenses/MPL-2.0). Like all open source code, you use this code at your own risk.
 
-[1]:https://github.com/biancode
-[2]:https://github.com/BiancoRoyal/woopsa-rust
-
-
-
-# Woopsa
-This is the Rust Woopsa module.
-To find out more about Woopsa and get the C#, Embedded C or JavaScript implementation, go to http://www.woopsa.org!
-
-Woopsa is a protocol that's simple, lightweight, free, open-source, web and object-oriented, publish-subscribe, real-time capable and Industry 4.0 ready.
-It contributes to the revolution of the Internet of Things.
-
-Woopsa allows you to share the complete object model of your application in a way that's similar to OPC UA.
-It's based on rock-solid foundations such as HTTP and JSON, which makes it work on the web out-of-the-box. 
-Our mission is to get Woopsa on as many platforms as possible. 
-Today, Rust, C# and JavaScript implementations exist, but there are much more to come!
-As a node module, Woopsa is very useful if you wish to quickly create a RESTful API. 
-On the server-side, just give Woopsa any JavaScript object with properties and functions, 
-and the library will create a RESTful API allowing you to read/write properties and call functions, automagically!
-
-To give it a test, just go on `http://{ip-of-your-server}/woopsa/read/Temperature` and see the magic! 
-Woopsa is fully RESTful which means you can easily test it with your browser. 
-It publishes your entire object's structure, and you can see all the data it publishes by going on `http://{ip-of-your-server}/woopsa/meta/` .
-
-On the client-side, just get the Woopsa library on http://www.woopsa.org and you can immediately work with your object:
-
-## Getting started
-Our [Getting Started](http://www.woopsa.org/get-started/) tutorial allows you to get started quickly with Woopsa. 
-It's really easy and we promise you'll be convinced!
-
+[MPL-2.0](LICENSE)

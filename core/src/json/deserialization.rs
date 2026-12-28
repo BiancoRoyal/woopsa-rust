@@ -1,3 +1,0 @@
-trait WoopsaDeserialization {}
-
-impl WoopsaDeserialization {}

@@ -1,3 +1,0 @@
-struct SubscriptionChannel;
-
-impl SubscriptionChannel {}

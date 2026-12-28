@@ -1,3 +1,0 @@
-struct Subscription {}
-
-impl Subscription {}

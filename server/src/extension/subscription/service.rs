@@ -1,3 +1,0 @@
-struct SubscriptionService;
-
-impl SubscriptionService {}
