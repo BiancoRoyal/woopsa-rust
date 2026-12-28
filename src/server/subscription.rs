@@ -122,7 +122,6 @@ struct QueuedNotification {
 
 struct Inner {
     channels: HashMap<i64, Channel>,
-    next_channel_id: i64,
     next_subscription_id: i64,
     next_notification_id: i64,
 }
@@ -151,7 +150,6 @@ pub fn build(
         shared: Arc::new(Shared {
             inner: Mutex::new(Inner {
                 channels: HashMap::new(),
-                next_channel_id: 1,
                 next_subscription_id: 1,
                 next_notification_id: MIN_NOTIFICATION_ID,
             }),
@@ -296,8 +294,9 @@ impl SubscriptionService {
     pub fn create_channel(&self, notification_queue_size: i64) -> i64 {
         self.start_sweeper();
         let mut inner = self.shared.inner.lock().unwrap();
-        let id = inner.next_channel_id;
-        inner.next_channel_id += 1;
+        let id = std::iter::repeat_with(random_channel_id)
+            .find(|id| !inner.channels.contains_key(id))
+            .expect("the iterator is infinite");
         inner.channels.insert(
             id,
             Channel {
@@ -647,6 +646,15 @@ fn alloc_notification_id(next: &mut i64) -> i64 {
         id + 1
     };
     id
+}
+
+/// Channel ids are random, not counted: after a server restart a client that
+/// still uses its old id must not hit the new channel of another client.
+/// Positive `Int32` values, which every reference client can handle.
+fn random_channel_id() -> i64 {
+    use std::hash::{BuildHasher, RandomState};
+    let random = RandomState::new().hash_one(std::time::Instant::now());
+    1 + (random % (i32::MAX as u64)) as i64
 }
 
 fn invalid_channel(channel_id: i64) -> WoopsaError {

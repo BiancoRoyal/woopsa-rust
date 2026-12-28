@@ -9,14 +9,14 @@ description = "A pure Rust implementation of the WOOPSA protocol (Web Object-Ori
 keywords = ["woopsa", "iiot", "automation", "opcua", "fieldbus"]
 categories = ["network-programming", "web-programming::http-server"]
 repository = "https://github.com/BiancoRoyal/woopsa-rust"
-homepage = "https://github.com/BiancoRoyal/woopsa-rust"
 documentation = "https://docs.rs/woopsa"
 readme = "README.md"
 
 [features]
 default = []
-server = ["dep:axum", "dep:hyper", "dep:http-body-util", "dep:tokio", "dep:serde_json", "dep:form_urlencoded"]
-client = ["dep:reqwest", "dep:tokio", "dep:serde_json", "dep:form_urlencoded"]
+server = ["dep:axum", "dep:hyper", "dep:http-body-util", "dep:tokio", "dep:serde_json", "dep:form_urlencoded", "dep:base64"]
+client = ["dep:reqwest", "dep:tokio", "dep:serde_json", "dep:form_urlencoded", "dep:base64"]
+tls = ["server", "dep:axum-server", "dep:rustls", "dep:rcgen"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -30,14 +30,21 @@ http-body-util = { version = "0.1", optional = true }
 tokio = { version = "1", optional = true, features = ["rt", "rt-multi-thread", "time", "sync", "macros", "net"] }
 serde_json = { version = "1", optional = true, features = ["preserve_order"] }
 form_urlencoded = { version = "1", optional = true }
+base64 = { version = "0.22", optional = true }
+
+# tls (server-side https)
+axum-server = { version = "0.8", optional = true, features = ["tls-rustls"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rcgen = { version = "0.13", optional = true, default-features = false, features = ["aws_lc_rs", "pem"] }
 
 # client
-reqwest = { version = "0.12", optional = true, features = ["json"] }
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["charset", "form", "http2", "json", "rustls", "system-proxy"] }
 
 [dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { version = "1", features = ["full"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "json"] }
 
 [[example]]
 name = "weather_station"
@@ -77,4 +84,19 @@ required-features = ["server", "client"]
 [[test]]
 name = "spec_v1_2_1"
 path = "tests/conformance/spec_v1_2_1.rs"
+required-features = ["server", "client"]
+
+[[test]]
+name = "auth"
+path = "tests/auth.rs"
+required-features = ["server", "client"]
+
+[[test]]
+name = "tls"
+path = "tests/tls.rs"
+required-features = ["tls", "client"]
+
+[[test]]
+name = "reconnect"
+path = "tests/reconnect.rs"
 required-features = ["server", "client"]

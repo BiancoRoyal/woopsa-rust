@@ -7,9 +7,12 @@
 //   # terminal 2:
 //   WOOPSA_URL=http://127.0.0.1:8899/woopsa \
 //     cargo run --example interop_check --features server,client
+//
+// WOOPSA_USER and WOOPSA_PASS add HTTP Basic authentication.
 
 use std::collections::HashMap;
 
+use woopsa::WoopsaError;
 use woopsa::client::{SubscriptionChannel, WoopsaClient};
 use woopsa::value::{WoopsaValue, WoopsaValueType};
 
@@ -17,7 +20,16 @@ use woopsa::value::{WoopsaValue, WoopsaValueType};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let base =
         std::env::var("WOOPSA_URL").unwrap_or_else(|_| "http://127.0.0.1:8899/woopsa".into());
-    let client = WoopsaClient::new(&base)?;
+    let mut client = WoopsaClient::new(&base)?;
+    if let Ok(user) = std::env::var("WOOPSA_USER") {
+        let denied = client.read("/Temperature").await;
+        assert!(
+            matches!(denied, Err(WoopsaError::Unauthorized(_))),
+            "{denied:?}"
+        );
+        client = client.with_credentials(&user, &std::env::var("WOOPSA_PASS")?)?;
+        println!("access without credentials denied, continuing as {user}");
+    }
     println!("Connecting to {base} …");
 
     // 1. meta — the C# demo root exposes WeatherStation

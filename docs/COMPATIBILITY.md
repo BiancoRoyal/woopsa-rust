@@ -73,21 +73,32 @@ echoes it.
 The JS `WaitNotification` stall is a reference-implementation defect (its
 timeout callback does not complete the HTTP response). The Rust client's
 per-request timeout (`WoopsaClient::with_request_timeout`) guards against it;
-the CTT classifies the resulting transport error as SKIP (server deviation),
+the CTT classifies the resulting timeout as SKIP (server deviation),
 not FAIL.
 
 ## Authentication
 
 | Behaviour | Rust | C# | JS |
 |---|---|---|---|
-| HTTP Basic auth | planned v0.4 | ✅ (`WWWAuthenticator`, 401 + `WWW-Authenticate`) | ✅ (`basic-auth` middleware) |
+| HTTP Basic auth | ✅ (`AuthConfig`, 401 + `WWW-Authenticate`) | ✅ (`WWWAuthenticator`, 401 + `WWW-Authenticate`) | ✅ (`basic-auth` middleware) |
+| HTTPS | ✅ (feature `tls`) | not built in | not built in |
+
+The specification does not define authentication or transport security; the C#
+reference is the yardstick. Both directions are checked with real data, see
+[interop-reproduction.md](interop-reproduction.md): the C# client against the
+Rust server with Basic and with Basic over HTTPS, the Rust client against the
+C# server with Basic.
+
+Character encoding of credentials: the C# server decodes them as ISO-8859-1.
+This client sends UTF-8 (RFC 7617), so a C# server rejects names and passwords
+with characters outside ASCII. The Rust server accepts both encodings.
 
 ## Conformance summary (woopsa-ctt, 2026-12-28)
 
 | Server under test | Result |
 |---|---|
-| Rust `woopsa` server (weather_station example) | **18/18 PASS** |
-| C# reference `WoopsaDemoServer` (net10.0) | **17 PASS** + 1 documented deviation (malformed-write class) |
+| Rust `woopsa` server (weather_station example) | **18/18 PASS**; 20/20 with Basic, also over HTTPS |
+| C# reference `WoopsaDemoServer` (net10.0) | **17 PASS** + 1 documented deviation (malformed-write class); 19 PASS + 1 with Basic |
 | JS reference `simple-server.js` (node v24) | **14 PASS** (one with missing id echo) + 3 SKIP caused by the wait-poll stall |
 
 `tests/conformance/spec_v1_2_1.rs` holds one module per chapter of the
@@ -97,7 +108,7 @@ Known limits: a `PropertyLink` with a server part is rejected even if it names
 this server, because the server does not know its own public URL; the server
 answers under any one-segment route prefix, not only `/woopsa`.
 
-CI runs the CTT against the Rust server (Linux job).
+CI runs the CTT against the Rust server, open and with Basic over HTTPS (Linux job).
 `tests/data_flow.rs` proves that payloads arrive unchanged in both directions,
 including over connections that drop responses. The C# and JS
 reference servers are exercised manually via the commands documented in

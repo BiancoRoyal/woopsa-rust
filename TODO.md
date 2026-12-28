@@ -35,8 +35,11 @@ See [docs/ROADMAP-v1.2.x.md](docs/ROADMAP-v1.2.x.md) for the full plan.
 - [x] v0.3: spec-conformance suite + CTT (compliance test tool) + interop
       harness against C#/JS reference servers; negative TimeSpan, JS interval
       defaults
-- [ ] v0.4: HTTP Basic Auth (C# `WWWAuthenticator` model), TLS, client
+- [x] 1.2.1: HTTP Basic Auth (C# `WWWAuthenticator` model), TLS, client
       timeouts/reconnect
+- [ ] before 1.2.1: decide on `chrono` (reported as unmaintained,
+      RUSTSEC-2026-0543); its `DateTime<Utc>` is part of the public API, so a
+      replacement such as `jiff` is a breaking change
 - [ ] v0.5: `woopsa-derive` proc-macro, blocking client, subscribe-callback API
 - [ ] v1.0: production hardening (soak tests, tracing, benchmarks, stable API)
 - [ ] v1.2.0: formal compatibility matrix (`docs/COMPATIBILITY.md`)

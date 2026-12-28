@@ -36,17 +36,16 @@ Ziel: jeden Norm-Satz der Spec v1.2.1 erfüllen bzw. durch Tests belegen.
 Release-Kriterium: jeder Spec-Abschnitt ist durch die Conformance-Suite
 abgedeckt.
 
-## M2 (v0.4) — Authentifizierung und Transport-Härte
+## M2 — Authentifizierung und Transport-Härte (erscheint mit 1.2.1)
 
-- **HTTP Basic Auth** (C#-`WWWAuthenticator`-Modell): axum-Middleware, Client
-  mit Benutzer/Passwort, 401 + `WWW-Authenticate: Basic realm="…"`.
-- **TLS**: Doku + Beispiel für TLS-Terminierung (axum-rustls) und
-  Reverse-Proxy-Betrieb; Client mit rustls für https-URLs.
-- **Timeouts/Resilienz**: konfigurierbare Request-Timeouts am Client,
-  Reconnect-Logik nach `WoopsaInvalidSubscriptionChannelException` beim
-  WaitNotification-Langpolling.
+- **HTTP Basic Auth** (C#-`WWWAuthenticator`-Modell) für Server und Client.
+- **TLS**: `serve_tls` im Server; der Client prüft Zertifikate immer und kann
+  einer eigenen CA vertrauen.
+- **Resilienz**: Verbindungs- und Wartezeiten sind begrenzt. Abos überstehen
+  Verbindungsabbrüche und Serverneustarts; mögliche Lücken werden gemeldet.
 
-Release-Kriterium: Basic-Auth-Interop mit dem C#-Demo-Server getestet.
+Beleg: `tests/auth.rs`, `tests/tls.rs`, `tests/reconnect.rs` und der
+Datenaustausch mit der C#-Referenz (`docs/interop-reproduction.md`).
 
 ## M3 (v0.5) — Ergonomie und Ökosystem
 

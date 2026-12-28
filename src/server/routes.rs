@@ -87,7 +87,7 @@ fn json_response(value: Value) -> Response {
 /// Longest error description repeated in the HTTP status line.
 const MAX_REASON_LENGTH: usize = 200;
 
-fn error_response(error: WoopsaError) -> Response {
+pub(super) fn error_response(error: WoopsaError) -> Response {
     // Printable ASCII only: the message may quote client input.
     let reason: String = error
         .to_string()
@@ -116,11 +116,14 @@ fn verb_response(result: Result<Value, WoopsaError>) -> Response {
 }
 
 /// Unknown verb, or a verb used with the wrong HTTP method (404 like in C#).
-async fn unroutable(method: axum::http::Method, uri: axum::http::Uri) -> Response {
-    error_response(WoopsaError::not_found(format!(
-        "No Woopsa verb at {method} {}",
-        uri.path()
-    )))
+async fn unroutable(request: Request) -> Response {
+    let message = format!(
+        "No Woopsa verb at {} {}",
+        request.method(),
+        request.uri().path()
+    );
+    discard_request(request).await;
+    error_response(WoopsaError::not_found(message))
 }
 
 /// Woopsa path of the request; undecodable paths yield a Woopsa error.
@@ -151,7 +154,7 @@ impl<S: Send + Sync> FromRequest<S> for Form {
     }
 }
 
-/// How long the rest of an oversized request is read before answering.
+/// How long the body of a rejected request is read before answering.
 const MAX_DISCARD_TIME: Duration = Duration::from_secs(10);
 
 async fn read_body(mut body: Body) -> Result<Vec<u8>, WoopsaError> {
@@ -161,9 +164,7 @@ async fn read_body(mut body: Body) -> Result<Vec<u8>, WoopsaError> {
             Ok(frame) => bytes.extend_from_slice(frame.data_ref().map_or(&[], |data| data)),
             Err(error) if exceeds_limit(&error) => {
                 drop(bytes);
-                // Closing while the client still sends would reset the
-                // connection, and the client would never see the error.
-                let _ = tokio::time::timeout(MAX_DISCARD_TIME, discard(body)).await;
+                discard(body).await;
                 return Err(WoopsaError::invalid_operation("Request body too large"));
             }
             Err(error) => {
@@ -176,15 +177,25 @@ async fn read_body(mut body: Body) -> Result<Vec<u8>, WoopsaError> {
     Ok(bytes)
 }
 
-/// Reads the rest of a body that exceeds its limit without keeping it.
+/// Reads the rest of the body without keeping it, before an early answer:
+/// closing while the client still sends would reset the connection, and the
+/// client would never see the error.
 async fn discard(mut body: Body) {
-    while let Some(frame) = body.frame().await {
-        if frame.is_err_and(|error| !exceeds_limit(&error)) {
-            return;
+    let read = async {
+        while let Some(frame) = body.frame().await {
+            if frame.is_err_and(|error| !exceeds_limit(&error)) {
+                return;
+            }
+            // Lets the timeout end the loop even if data is always available.
+            tokio::task::yield_now().await;
         }
-        // Lets the timeout end the loop even if data is always available.
-        tokio::task::yield_now().await;
-    }
+    };
+    let _ = tokio::time::timeout(MAX_DISCARD_TIME, read).await;
+}
+
+/// Reads and drops the body of a request that is rejected unseen.
+pub(super) async fn discard_request(request: Request) {
+    discard(request.into_body()).await;
 }
 
 fn exceeds_limit(error: &axum::Error) -> bool {

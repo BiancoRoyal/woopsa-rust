@@ -37,6 +37,16 @@ jobs:
           target/debug/examples/weather_station 8085 &
           curl --retry 20 --retry-delay 1 --retry-connrefused -sf http://127.0.0.1:8085/woopsa/meta
           target/debug/woopsa-ctt http://127.0.0.1:8085/woopsa
+      - name: Compliance test tool with authentication and HTTPS
+        if: runner.os == 'Linux'
+        env:
+          WOOPSA_USER: operator
+          WOOPSA_PASS: ci-only
+          WOOPSA_CA_FILE: ${{ runner.temp }}/ca.pem
+        run: |
+          target/debug/examples/weather_station 8443 &
+          curl --retry 20 --retry-delay 1 --retry-all-errors -sf --cacert "$WOOPSA_CA_FILE" -u "$WOOPSA_USER:$WOOPSA_PASS" https://127.0.0.1:8443/woopsa/meta
+          target/debug/woopsa-ctt https://127.0.0.1:8443/woopsa
 
   msrv:
     runs-on: ubuntu-latest

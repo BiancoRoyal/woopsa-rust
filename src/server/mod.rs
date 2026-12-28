@@ -3,11 +3,16 @@
 //! Publishes a root [`crate::node::WoopsaNode`] under `/{prefix}{verb}/…` with
 //! the four standard verbs, plus the MultiRequest root method and the
 //! SubscriptionService object — matching the C# `WoopsaServer` route model.
+//! [`AuthConfig`] adds HTTP Basic authentication, `serve_tls` (feature `tls`)
+//! HTTPS.
 
+pub mod auth;
 pub mod multirequest;
 pub mod resolver;
 pub mod routes;
 pub mod subscription;
+#[cfg(feature = "tls")]
+mod tls;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -19,11 +24,15 @@ use crate::node::{MethodMeta, PropertyMeta, WoopsaNode};
 use crate::object::WoopsaObject;
 use crate::value::WoopsaValue;
 
+pub use auth::AuthConfig;
 pub use resolver::{Resolved, resolve};
 pub use routes::WoopsaServerState;
 pub use subscription::{
     SubscriptionConfig, SubscriptionService, build as build_subscription_service,
 };
+
+#[cfg(feature = "tls")]
+pub use tls::{generate_self_signed_cert, serve_tls};
 
 /// Default route prefix (C# `DefaultServerPrefix` is "/woopsa/").
 pub const DEFAULT_SERVER_PREFIX: &str = "/woopsa";

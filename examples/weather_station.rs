@@ -11,12 +11,16 @@
 //! Then open in your browser:
 //! - `http://localhost:8080/woopsa/meta` — object structure
 //! - `http://localhost:8080/woopsa/read/WeatherStation/Temperature`
+//!
+//! `WOOPSA_USER` and `WOOPSA_PASS` require HTTP Basic authentication. With the
+//! feature `tls`, `WOOPSA_CA_FILE=<file>` serves HTTPS with a self-signed
+//! certificate, which is written to that file for the clients.
 
 use std::sync::{Arc, Mutex};
 
 use woopsa::node::ArgumentInfo;
 use woopsa::object::WoopsaObject;
-use woopsa::server::{SubscriptionConfig, build_router};
+use woopsa::server::{AuthConfig, SubscriptionConfig, build_router};
 use woopsa::value::{WoopsaValue, WoopsaValueType};
 
 /// The application model — a plain Rust struct, no library types involved.
@@ -153,20 +157,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|p| p.parse().ok())
         .unwrap_or(8081);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    println!("Woopsa server listening on http://{addr}");
+    let certificate_file = std::env::var_os("WOOPSA_CA_FILE");
+    let scheme = if certificate_file.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    println!("Woopsa server listening on {scheme}://{addr}");
     println!("Some examples of what you can do directly from your browser:");
     println!(" * View the object hierarchy of the root object:");
-    println!("   http://localhost:{port}/woopsa/meta");
+    println!("   {scheme}://localhost:{port}/woopsa/meta");
     println!(" * Read the value of a property:");
-    println!("   http://localhost:{port}/woopsa/read/WeatherStation/Temperature");
+    println!("   {scheme}://localhost:{port}/woopsa/read/WeatherStation/Temperature");
     println!();
 
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async move {
-        let (_state, router) = build_router(root, SubscriptionConfig::default(), true, true);
+        let (_state, mut router) = build_router(root, SubscriptionConfig::default(), true, true);
+        if let Ok(user) = std::env::var("WOOPSA_USER") {
+            router = AuthConfig::credentials(user, std::env::var("WOOPSA_PASS")?).protect(router);
+        }
         let listener = tokio::net::TcpListener::bind(addr).await?;
         println!("Serving … press Ctrl+C to stop.");
-        axum::serve(listener, router).await?;
+        match certificate_file {
+            None => axum::serve(listener, router).await?,
+            #[cfg(feature = "tls")]
+            Some(file) => {
+                let names = ["localhost", "127.0.0.1"];
+                let (key, certificate) = woopsa::server::generate_self_signed_cert(&names)?;
+                std::fs::write(file, &certificate)?;
+                woopsa::server::serve_tls(listener, router, key.as_bytes(), certificate.as_bytes())
+                    .await?;
+            }
+            #[cfg(not(feature = "tls"))]
+            Some(_) => return Err("WOOPSA_CA_FILE needs the feature `tls`".into()),
+        }
         Ok::<(), Box<dyn std::error::Error>>(())
     })
 }

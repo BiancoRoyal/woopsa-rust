@@ -76,10 +76,34 @@ client phrases its requests differently. This run sends real data with the
 original `WoopsaClient` and compares it with what the Rust server holds:
 
 ```sh
-cargo run --example weather_station --features server 8085 &
+cargo run --example weather_station --features server -- 8085 &
 cd interop/csharp-client
 dotnet run -p:WoopsaDll=<woopsa-cs>/Sources/DotNet/WoopsaDemoServer/bin/Debug/net10.0/Woopsa.dll \
   -- http://127.0.0.1:8085/woopsa
 ```
 
 Expected last line: `C# CLIENT -> RUST SERVER: ALL OK`.
+
+## 7. With authentication and HTTPS
+
+`weather_station`, `woopsa-ctt`, `interop_check` and the C# client read the same
+variables: `WOOPSA_USER`, `WOOPSA_PASS`, and `WOOPSA_CA_FILE` for HTTPS.
+
+```sh
+export WOOPSA_USER=operator WOOPSA_PASS=secret
+
+# C# client and CTT -> Rust server over HTTPS (the server writes ca.pem)
+export WOOPSA_CA_FILE=$PWD/ca.pem
+cargo run --example weather_station --features tls -- 8443 &
+cargo run --bin woopsa-ctt --features client -- https://127.0.0.1:8443/woopsa
+(cd interop/csharp-client && dotnet run -p:WoopsaDll=<Woopsa.dll> -- https://127.0.0.1:8443/woopsa)
+unset WOOPSA_CA_FILE
+
+# Rust client -> C# server
+(cd interop/csharp-server && dotnet run -p:WoopsaDll=<Woopsa.dll> -- 8897 operator secret) &
+WOOPSA_URL=http://127.0.0.1:8897/woopsa \
+  cargo run --example interop_check --features server,client
+```
+
+The original C# client cannot be given a certificate to trust. For HTTPS the
+program replaces its private `HttpClient`; the protocol code stays original.

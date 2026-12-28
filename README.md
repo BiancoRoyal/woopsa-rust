@@ -50,7 +50,55 @@ root.add_item(Arc::new(device));
 |----------|---------|-------------------------------------|
 | `server` | off     | axum-based WOOPSA server, subscriptions, multi-request |
 | `client` | off     | reqwest-based async client          |
+| `tls`    | off     | HTTPS serving (rustls), self-signed certificate helper — implies `server` |
 | —        | ✓       | protocol core: types, values, paths, links, JSON envelopes |
+
+## Security: HTTP Basic Auth & TLS
+
+Protect a server with HTTP Basic authentication, as in the C# reference, and
+serve it over HTTPS (feature `tls`):
+
+```rust,no_run
+use woopsa::object::WoopsaObject;
+use woopsa::server::{AuthConfig, SubscriptionConfig, build_router, serve_tls};
+
+# async fn go() -> Result<(), Box<dyn std::error::Error>> {
+let root = WoopsaObject::root();
+// … build your tree …
+let (_state, router) = build_router(root, SubscriptionConfig::default(), true, true);
+let router = AuthConfig::credentials("operator", "secret").protect(router);
+
+let listener = tokio::net::TcpListener::bind("0.0.0.0:8443").await?;
+let key = std::fs::read("server.key")?;
+let certificate_chain = std::fs::read("server.pem")?;
+serve_tls(listener, router, &key, &certificate_chain).await?;
+# Ok(())
+# }
+```
+
+`AuthConfig::check` takes a closure for several users or your own password
+store. Basic credentials are readable on the wire, so use them only with HTTPS
+or in a trusted network. `axum::serve` behind a reverse proxy that terminates
+TLS works as well.
+
+The client always verifies certificates. For a private CA or a self-signed
+certificate (`generate_self_signed_cert`), hand it over explicitly:
+
+```rust,no_run
+use woopsa::client::WoopsaClient;
+
+# async fn go() -> Result<(), Box<dyn std::error::Error>> {
+let client = WoopsaClient::new("https://plant.example:8443/woopsa")?
+    .with_credentials("operator", "secret")?
+    .with_root_certificate(&std::fs::read("ca.pem")?)?;
+let value = client.read("WeatherStation/Temperature").await?;
+# let _ = value;
+# Ok(())
+# }
+```
+
+Try it: `WOOPSA_USER=operator WOOPSA_PASS=secret WOOPSA_CA_FILE=ca.pem cargo run
+--example weather_station --features tls` writes its certificate to `ca.pem`.
 
 ## Quickstart (server)
 
@@ -94,6 +142,28 @@ println!("{}", temperature.as_text());
 # }
 ```
 
+Subscriptions reconnect on their own when the connection breaks or the server
+restarts. If notifications may be missing, `wait_notifications` says so once:
+
+```rust,no_run
+use std::time::Duration;
+use woopsa::WoopsaError;
+use woopsa::client::{SubscriptionChannel, WoopsaClient};
+
+# async fn go(client: WoopsaClient) -> Result<(), WoopsaError> {
+let mut channel = SubscriptionChannel::create(&client, 1000).await?;
+let interval = Duration::from_millis(100);
+channel.register("/WeatherStation/Temperature", interval, interval).await?;
+loop {
+    match channel.wait_notifications().await {
+        Ok(batch) => println!("{batch:?}"),
+        Err(WoopsaError::NotificationsLost(why)) => eprintln!("gap: {why}"),
+        Err(error) => return Err(error),
+    }
+}
+# }
+```
+
 ## Protocol coverage
 
 - **Verbs**: `meta`, `read`, `write`, `invoke` (`GET`/`POST`, form-urlencoded
@@ -121,24 +191,21 @@ The version line targets **spec conformance**: a `woopsa` release `1.2.x`
 implements WOOPSA specification v1.2.x completely (every normative clause,
 including both native extensions, authenticated and unauthenticated operation).
 
-- **v0.3** — conformance completion: spec-section test suite, CTT
-  (compliance test tool), interop harness against the C#/JS reference servers,
-  interop fixes (negative TimeSpan, JS default intervals)
-- **v0.4** — HTTP Basic Auth + TLS + client resilience (timeouts, reconnect)
-- **v0.5** — ergonomics: `woopsa-derive` proc-macro (compile-time struct
-  exposure), blocking client, subscribe-callback API
-- **v1.0** — production hardening: soak tests, tracing, benchmarks, stable API
-- **v1.2.0/v1.2.1** — full spec-parity release with a formal compatibility
-  matrix (`docs/COMPATIBILITY.md`); afterwards maintenance mode
+- **0.3** (released) — conformance test suite, compliance test tool, checks
+  against the C# and JavaScript reference servers
+- **1.2.1** (next) — authentication, TLS, reconnecting client, a test for every
+  normative clause, and the feature `machinery` with the information models of
+  OPC UA for Machinery
 
-See [docs/ROADMAP-v1.2.x.md](docs/ROADMAP-v1.2.x.md) for the complete plan
-with acceptance criteria per milestone.
+See [docs/ROADMAP-v1.2.x.md](docs/ROADMAP-v1.2.x.md) for the steps.
 
 ## Contributing
 
-Pull requests welcome — run `cargo fmt`, `cargo clippy --all-features
---all-targets -- -D warnings` and `cargo test --all-features` before
-submitting.
+See [CONTRIBUTING.md](CONTRIBUTING.md) — in short: branch from `master`,
+Conventional Commits, and `cargo fmt`, `cargo clippy --all-features
+--all-targets -- -D warnings`, `cargo test --all-features` green before you
+push. Protocol changes should be reflected in `woopsa-ctt` and
+[`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
 
 ## Authors
 

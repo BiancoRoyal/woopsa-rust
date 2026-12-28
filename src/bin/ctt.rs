@@ -16,6 +16,9 @@
 //!
 //! Usage:
 //!   cargo run --bin woopsa-ctt --features client -- <server-url>
+//!
+//! Environment: `WOOPSA_USER` and `WOOPSA_PASS` for HTTP Basic authentication,
+//! `WOOPSA_CA_FILE` (PEM) for the CA or self-signed certificate of the server.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -153,6 +156,15 @@ async fn discover(client: &WoopsaClient) -> Discovery {
     discovery
 }
 
+/// Client for `url`; trusts the certificates in the file `WOOPSA_CA_FILE`.
+fn anonymous_client(url: &str) -> Result<WoopsaClient, WoopsaError> {
+    let client = WoopsaClient::new(url)?.with_request_timeout(Duration::from_secs(10));
+    match std::env::var_os("WOOPSA_CA_FILE") {
+        Some(file) => client.with_root_certificate(&std::fs::read(file)?),
+        None => Ok(client),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let url = std::env::args()
@@ -164,12 +176,26 @@ async fn main() {
 
     // Guard every request: some servers (e.g. the idle JS reference) hold
     // WaitNotification long-polls indefinitely; the CTT must stay in control.
-    let client = match WoopsaClient::new(&url) {
-        Ok(c) => c.with_request_timeout(Duration::from_secs(10)),
+    let anonymous = match anonymous_client(&url) {
+        Ok(client) => client,
         Err(e) => {
             eprintln!("cannot build client: {e}");
             std::process::exit(2);
         }
+    };
+    let credentials = std::env::var("WOOPSA_USER").ok().map(|user| {
+        let password = std::env::var("WOOPSA_PASS").unwrap_or_default();
+        (user, password)
+    });
+    let client = match &credentials {
+        Some((user, password)) => match anonymous.clone().with_credentials(user, password) {
+            Ok(client) => client,
+            Err(e) => {
+                eprintln!("cannot set credentials: {e}");
+                std::process::exit(2);
+            }
+        },
+        None => anonymous.clone(),
     };
 
     let mut ctt = Ctt {
@@ -179,6 +205,27 @@ async fn main() {
 
     // -- 1. Reachability & root meta --------------------------------------
     println!("\n== 1. Reachability & root meta ==");
+
+    if let Some((user, password)) = &credentials {
+        let wrong = anonymous
+            .clone()
+            .with_credentials(user, &format!("{password}x"));
+        let attempts = [
+            ("request without credentials → 401", Ok(anonymous.clone())),
+            ("request with wrong password → 401", wrong),
+        ];
+        for (name, attempt) in attempts {
+            match attempt
+                .expect("the user name was accepted before")
+                .meta("")
+                .await
+            {
+                Err(WoopsaError::Unauthorized(_)) => ctt.pass(name),
+                Err(e) => ctt.fail(name, e),
+                Ok(_) => ctt.fail(name, "the server answered"),
+            }
+        }
+    }
     let root = match client.meta("").await {
         Ok(m) => m,
         Err(e) => {
@@ -401,7 +448,9 @@ async fn main() {
         .or_else(|| discovery.read_prop.clone());
     if let Some(watch) = &watch {
         match SubscriptionChannel::create(&client, 10).await {
-            Ok(mut channel) => {
+            Ok(channel) => {
+                // Report a server that does not answer instead of retrying.
+                let mut channel = channel.with_reconnect_timeout(Duration::ZERO);
                 ctt.pass("CreateSubscriptionChannel");
                 match channel
                     .register(watch, Duration::from_millis(20), Duration::from_millis(20))
@@ -484,7 +533,7 @@ async fn main() {
                             // WaitNotification long-polls open beyond its
                             // documented 5 s timeout — documented in
                             // docs/COMPATIBILITY.md. Classify as SKIP.
-                            Err(WoopsaError::Other(msg)) if msg.contains("HTTP request failed") => {
+                            Err(e) if is_timeout(&e) => {
                                 ctt.skip(
                                     "WaitNotification initial value",
                                     "server did not answer within long-poll window (JS reference deviation)",
@@ -536,9 +585,9 @@ async fn service_call(
         .await
 }
 
-/// The request never got an HTTP answer (dropped connection, timeout).
-fn is_transport_error(error: &WoopsaError) -> bool {
-    matches!(error, WoopsaError::Other(msg) if msg.contains("HTTP request failed"))
+/// The server accepted the request but did not answer in time.
+fn is_timeout(error: &WoopsaError) -> bool {
+    matches!(error, WoopsaError::Connection(message) if message.contains("timed out"))
 }
 
 /// Delivery guarantees the reference servers give beyond the happy path. Uses
@@ -582,7 +631,7 @@ async fn check_subscription_reliability(client: &WoopsaClient, ctt: &mut Ctt, wa
     let _ = register(&channel, "0.02").await;
     match (wait(&channel, "0").await, wait(&channel, "0").await) {
         (Ok(Some(first)), Ok(Some(again))) if first == again => ctt.pass(REDELIVERY),
-        (Err(e), _) | (_, Err(e)) if is_transport_error(&e) => ctt.skip(REDELIVERY, STALL),
+        (Err(e), _) | (_, Err(e)) if is_timeout(&e) => ctt.skip(REDELIVERY, STALL),
         other => ctt.fail(REDELIVERY, format!("first ids: {other:?}")),
     }
 
@@ -596,17 +645,17 @@ async fn check_subscription_reliability(client: &WoopsaClient, ctt: &mut Ctt, wa
         (Err(WoopsaError::NotificationsLost(_)), Err(WoopsaError::NotificationsLost(_))) => {
             match wait(&small, "0").await {
                 Ok(_) => ctt.pass(LOSS),
-                Err(e) if is_transport_error(&e) => ctt.skip(LOSS, STALL),
+                Err(e) if is_timeout(&e) => ctt.skip(LOSS, STALL),
                 Err(e) => ctt.fail(LOSS, e),
             }
         }
-        (Err(e), _) | (_, Err(e)) if is_transport_error(&e) => ctt.skip(LOSS, STALL),
+        (Err(e), _) | (_, Err(e)) if is_timeout(&e) => ctt.skip(LOSS, STALL),
         other => ctt.fail(LOSS, format!("{other:?}")),
     }
 
     // any answer will do, a dropped connection means the handler crashed
     match register(&channel, "NaN").await {
-        Err(e) if is_transport_error(&e) => ctt.fail(HOSTILE, e),
+        Err(e @ WoopsaError::Connection(_)) => ctt.fail(HOSTILE, e),
         _ => ctt.pass(HOSTILE),
     }
 }
