@@ -26,7 +26,7 @@ async fn serve(auth: AuthConfig) -> String {
     let (_state, router) = build_router(root, SubscriptionConfig::default(), true, true);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/woopsa", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, auth.protect(router)).await });
+    tokio::spawn(async move { woopsa::server::serve_http(listener, auth.protect(router)).await });
     base
 }
 

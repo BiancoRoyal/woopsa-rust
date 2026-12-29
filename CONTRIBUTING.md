@@ -1,9 +1,9 @@
 # Contributing to woopsa-rust
 
 Thanks for considering a contribution! This crate implements the WOOPSA
-specification (v1.2.x) in Rust and aims to stay **wire-compatible with the C#
-and JavaScript reference implementations** — keep that as the guiding star
-for every change.
+specification (v1.2.x) in Rust. **The specification decides.** The C# and
+JavaScript implementations are partners to test against: data must flow to and
+from them, but their internals and their deviations are no model for this crate.
 
 ## Getting started
 
@@ -52,9 +52,12 @@ and unmaintained ones (`cargo audit`).
 
 Any change touching the protocol surface must answer these:
 
-- Does the JSON on the wire stay byte-compatible with the C# reference
-  (`WoopsaFormat.cs`)? Envelope key order, quoting rules and the error
-  envelope are pinned in `src/meta.rs` and asserted in tests.
+- Which clause of the specification asks for it, and which test proves it?
+  Add both to the matrix in `docs/COMPATIBILITY.md`.
+- Do the C# and JavaScript implementations still understand it?
+  `interop/run.sh` exchanges real data with both.
+- Do values arrive unchanged? Compare what was sent with what was received,
+  including reals with 17 digits.
 - Are the results recorded in `docs/COMPATIBILITY.md` still accurate?
   Re-run the CTT against the Rust server and, where possible, the reference
   servers (see `docs/interop-reproduction.md`).

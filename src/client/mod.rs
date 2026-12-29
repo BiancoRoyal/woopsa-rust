@@ -20,22 +20,39 @@ pub struct WoopsaClient {
     http: reqwest::Client,
     /// Base URL without trailing slash, e.g. `http://host:8080/woopsa`.
     base: String,
-    /// Upper bound for a single request. `None` = no client-side bound
-    /// (server-side long-polling governs). The CTT and other strict users
-    /// set this to guard against servers that never answer.
-    request_timeout: Option<std::time::Duration>,
+    /// Upper bound for a single request.
+    request_timeout: Duration,
+    max_response_size: usize,
     /// Marked sensitive, so `Debug` does not print it.
     authorization: Option<HeaderValue>,
     root_certificates: Vec<reqwest::Certificate>,
 }
 
+/// Default time for a request, see [`WoopsaClient::with_request_timeout`].
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default for [`WoopsaClient::with_max_response_size`]: 64 MiB.
+pub const DEFAULT_MAX_RESPONSE_SIZE: usize = 64 * 1024 * 1024;
+
 /// Bound for establishing a connection, so an unreachable host is noticed.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Start of the error when the server is there, but does not answer in time.
+const NO_ANSWER: &str = "No answer in time";
+
+/// Start of the error for a response above the limit.
+const TOO_LARGE: &str = "The response is larger than";
+
+/// Shorter than the time after which servers close idle connections, so that
+/// no request is sent on a connection that is just being closed.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn http_client(roots: &[reqwest::Certificate]) -> Result<reqwest::Client, WoopsaError> {
     let mut builder = reqwest::Client::builder()
         .tls_backend_rustls()
-        .connect_timeout(CONNECT_TIMEOUT);
+        .connect_timeout(CONNECT_TIMEOUT)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        // A redirect could lead from HTTPS to HTTP and turns a write into a read.
+        .redirect(reqwest::redirect::Policy::none());
     if !roots.is_empty() {
         builder = builder.tls_certs_only(roots.iter().cloned());
     }
@@ -56,6 +73,9 @@ fn describe(error: &reqwest::Error) -> String {
 }
 
 fn connection_error(error: reqwest::Error) -> WoopsaError {
+    if error.is_timeout() && !error.is_connect() {
+        return WoopsaError::connection(format!("{NO_ANSWER}: {}", describe(&error)));
+    }
     WoopsaError::connection(describe(&error))
 }
 
@@ -64,10 +84,24 @@ impl WoopsaClient {
     pub fn new(base_url: impl Into<String>) -> Result<Self, WoopsaError> {
         let base = base_url.into();
         let base = base.trim_end_matches('/').to_string();
+        // Neither error repeats the URL: it may contain a password.
+        let url = reqwest::Url::parse(&base)
+            .map_err(|e| WoopsaError::invalid_operation(format!("Invalid server URL: {e}")))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(WoopsaError::invalid_operation(
+                "The server URL must start with http:// or https://",
+            ));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(WoopsaError::invalid_operation(
+                "Use with_credentials instead of credentials in the server URL",
+            ));
+        }
         Ok(WoopsaClient {
             http: http_client(&[])?,
             base,
-            request_timeout: None,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            max_response_size: DEFAULT_MAX_RESPONSE_SIZE,
             authorization: None,
             root_certificates: Vec::new(),
         })
@@ -105,26 +139,40 @@ impl WoopsaClient {
         Ok(self)
     }
 
-    /// Bound every request to `timeout`. Strongly recommended against
-    /// third-party servers: some reference implementations hold
-    /// `WaitNotification` long-polls indefinitely when idle. For subscriptions
-    /// it must exceed the time the server waits for notifications (5 s by
-    /// default), or idle periods look like a broken connection.
+    /// Bound every request to `timeout` instead of [`DEFAULT_REQUEST_TIMEOUT`].
+    /// For subscriptions it must exceed the time the server waits for
+    /// notifications (5 s by default), or idle periods look like a broken
+    /// connection. `Duration::MAX` waits forever.
     #[must_use]
     pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Self {
-        self.request_timeout = Some(timeout);
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Reject responses with more than `bytes` instead of
+    /// [`DEFAULT_MAX_RESPONSE_SIZE`].
+    #[must_use]
+    pub fn with_max_response_size(mut self, bytes: usize) -> Self {
+        self.max_response_size = bytes;
         self
     }
 
     /// `{base}/{verb}/{path}`; names are percent-encoded, so `path` must not be.
     fn url(&self, verb: &str, path: &str) -> Result<String, WoopsaError> {
-        let invalid = || WoopsaError::other(format!("Invalid server URL: {}", self.base));
+        let invalid = || WoopsaError::other("Invalid server URL");
+        let segments = crate::path::path_segments(path);
+        // URLs cannot express them: `/A/../B` would silently address `/A/B`.
+        if segments.iter().any(|s| matches!(*s, "." | "..")) {
+            return Err(WoopsaError::invalid_operation(format!(
+                "Relative path: {path}"
+            )));
+        }
         let mut url = reqwest::Url::parse(&self.base).map_err(|_| invalid())?;
         url.path_segments_mut()
             .map_err(|()| invalid())?
             .pop_if_empty()
             .push(verb)
-            .extend(crate::path::path_segments(path));
+            .extend(segments);
         Ok(url.into())
     }
 
@@ -133,10 +181,7 @@ impl WoopsaClient {
         if let Some(authorization) = &self.authorization {
             builder = builder.header(AUTHORIZATION, authorization.clone());
         }
-        match self.request_timeout {
-            Some(t) => builder.timeout(t),
-            None => builder,
-        }
+        builder.timeout(self.request_timeout)
     }
 
     /// `GET {base}/meta/{path}` — object metadata.
@@ -175,7 +220,7 @@ impl WoopsaClient {
             .send()
             .await
             .map_err(connection_error)?;
-        let json = Self::deserialize_response(response).await?;
+        let json = self.deserialize_response(response).await?;
         parse_value_envelope(&json)
     }
 
@@ -196,7 +241,7 @@ impl WoopsaClient {
             .send()
             .await
             .map_err(connection_error)?;
-        let json = Self::deserialize_response(response).await?;
+        let json = self.deserialize_response(response).await?;
         if json.is_null() {
             return Ok(WoopsaValue::null());
         }
@@ -226,22 +271,40 @@ impl WoopsaClient {
             .send()
             .await
             .map_err(connection_error)?;
-        Self::deserialize_response(response).await
+        self.deserialize_response(response).await
     }
 
-    async fn deserialize_response(response: reqwest::Response) -> Result<Value, WoopsaError> {
+    async fn deserialize_response(
+        &self,
+        mut response: reqwest::Response,
+    ) -> Result<Value, WoopsaError> {
         let status = response.status();
-        let text = response.text().await.map_err(connection_error)?;
+        if status.is_redirection() {
+            return Err(WoopsaError::other(format!(
+                "HTTP {status}: redirects are not followed; use the final URL"
+            )));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(connection_error)? {
+            if body.len() + chunk.len() > self.max_response_size {
+                return Err(WoopsaError::other(format!(
+                    "{TOO_LARGE} {} bytes",
+                    self.max_response_size
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&body);
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(WoopsaError::unauthorized(
                 "The server rejected the credentials, or requires some",
             ));
         }
         // Void methods return no data; some servers send an empty body for that.
-        if status.is_success() && text.trim().is_empty() {
+        if status.is_success() && body.trim_ascii().is_empty() {
             return Ok(Value::Null);
         }
-        let json: Value = match serde_json::from_str(&text) {
+        let json: Value = match serde_json::from_slice(body) {
             Ok(json) => json,
             Err(e) if status.is_success() => {
                 return Err(WoopsaError::other(format!("Invalid JSON response: {e}")));
@@ -274,29 +337,23 @@ impl WoopsaClient {
 }
 
 /// Map a wire error (`{"Error":true,"Message":…,"Type":…}` + HTTP status) to a
-/// typed [`WoopsaError`], mirroring the C# `DeserializeError` semantics.
+/// typed [`WoopsaError`].
 fn error_from_wire(type_name: &str, message: &str, http_status: u16) -> WoopsaError {
-    match crate::error::WoopsaErrorType::from_wire_name(type_name) {
-        Ok(kind) => match kind {
-            crate::error::WoopsaErrorType::NotFound => WoopsaError::NotFound(message.into()),
-            crate::error::WoopsaErrorType::InvalidOperationException => {
-                WoopsaError::InvalidOperation(message.into())
-            }
-            crate::error::WoopsaErrorType::NotificationsLost => {
-                WoopsaError::NotificationsLost(message.into())
-            }
-            crate::error::WoopsaErrorType::InvalidSubscriptionChannel => {
-                WoopsaError::InvalidSubscriptionChannel(message.into())
-            }
-            crate::error::WoopsaErrorType::Exception => WoopsaError::Other(message.into()),
-        },
+    use crate::error::WoopsaErrorType as Type;
+    let error: fn(String) -> WoopsaError = match (Type::from_wire_name(type_name), http_status) {
+        (Ok(Type::NotFound), _) => WoopsaError::NotFound,
+        (Ok(Type::InvalidOperationException), _) => WoopsaError::InvalidOperation,
+        (Ok(Type::NotificationsLost), _) => WoopsaError::NotificationsLost,
+        (Ok(Type::InvalidSubscriptionChannel), _) => WoopsaError::InvalidSubscriptionChannel,
+        (Ok(Type::Exception), _) => WoopsaError::Other,
         // unknown type name: fall back to the HTTP status mapping
-        Err(_) => match http_status {
-            404 => WoopsaError::NotFound(message.into()),
-            400 => WoopsaError::InvalidOperation(message.into()),
-            _ => WoopsaError::Other(format!("{type_name}: {message}")),
-        },
-    }
+        (Err(_), 404) => WoopsaError::NotFound,
+        (Err(_), 400) => WoopsaError::InvalidOperation,
+        (Err(_), _) => return WoopsaError::Other(format!("{type_name}: {message}")),
+    };
+    // A server of this crate has already put the kind of error in front.
+    let prefix = error(String::new()).to_string();
+    error(message.strip_prefix(&prefix).unwrap_or(message).to_string())
 }
 
 /// Parse a `{"Value":…,"Type":"…"}` envelope into a [`WoopsaValue`]
@@ -326,6 +383,8 @@ pub fn parse_value_envelope(json: &Value) -> Result<WoopsaValue, WoopsaError> {
 
     let as_text = match (&value_type, wire) {
         (WoopsaValueType::Null, _) => String::new(),
+        // keeps the quotes of a string and `null`, both are valid JSON
+        (WoopsaValueType::JsonData, json) => json.to_string(),
         (_, Value::String(s)) => s.clone(),
         (_, Value::Number(n)) => n.to_string(),
         (_, Value::Bool(b)) => {
@@ -339,7 +398,9 @@ pub fn parse_value_envelope(json: &Value) -> Result<WoopsaValue, WoopsaError> {
         (_, other) => other.to_string(),
     };
 
-    let mut value = WoopsaValue::new_unchecked(as_text, value_type);
+    // A value that contradicts its type must not reach the application.
+    let mut value = WoopsaValue::new_checked(&as_text, value_type)
+        .map_err(|e| WoopsaError::other(format!("Invalid value from the server: {e}")))?;
     if let Some(ts) = json.get("TimeStamp").and_then(Value::as_str) {
         let timestamp = parse_date_time(ts)
             .map_err(|_| WoopsaError::other(format!("Invalid TimeStamp: {ts}")))?;
@@ -355,19 +416,25 @@ pub const DEFAULT_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 /// How long [`SubscriptionChannel::wait_notifications`] tries to reconnect.
 pub const DEFAULT_RECONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Bound for one `WaitNotification` request without a request timeout, so a
-/// silently broken connection is noticed. Servers answer after 5 s by default.
-const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const MIN_RECONNECT_DELAY: Duration = Duration::from_millis(100);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
+/// Pause before an interrupted subscription is registered again; doubles up to
+/// the maximum, as a property that does not answer holds up the others.
+const MIN_RETRY_DELAY: Duration = Duration::from_secs(5);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// A subscription as the user requested it.
 #[derive(Debug, Clone)]
 struct Registration {
     /// Id given to the user; stays the same when the channel is restored.
     id: i64,
-    /// Id on the server.
-    server_id: i64,
+    /// Id on the server; `None` while it has to be registered (again).
+    server_id: Option<i64>,
+    /// The user knows that it is interrupted.
+    reported: bool,
+    /// When to register it, if it has no `server_id`.
+    retry_at: tokio::time::Instant,
+    retry_delay: Duration,
     property_path: String,
     monitor_interval: Duration,
     publish_interval: Duration,
@@ -388,6 +455,13 @@ pub struct SubscriptionChannel {
     next_id: i64,
     /// Loss that `wait_notifications` still has to report.
     unreported_loss: Option<String>,
+    /// Ids on the server that nobody uses: a call was cancelled before the
+    /// answer to its registration arrived.
+    orphans: Vec<i64>,
+    /// Whether the server has accepted a wait on this channel. If not, a new
+    /// channel does not help either, so the pauses must grow.
+    proven: bool,
+    reopen_delay: Duration,
 }
 
 fn integer(value: i64) -> WoopsaValue {
@@ -401,8 +475,7 @@ fn time_span(value: Duration) -> WoopsaValue {
 impl SubscriptionChannel {
     /// Create a subscription channel on the server (`CreateSubscriptionChannel`).
     pub async fn create(client: &WoopsaClient, queue_size: i64) -> Result<Self, WoopsaError> {
-        let mut client = client.clone();
-        client.request_timeout.get_or_insert(WAIT_TIMEOUT);
+        let client = client.clone();
         let channel_id = Self::open(&client, queue_size).await?;
         Ok(SubscriptionChannel {
             client,
@@ -413,6 +486,9 @@ impl SubscriptionChannel {
             registrations: Vec::new(),
             next_id: 1,
             unreported_loss: None,
+            orphans: Vec::new(),
+            proven: false,
+            reopen_delay: MIN_RECONNECT_DELAY,
         })
     }
 
@@ -474,17 +550,20 @@ impl SubscriptionChannel {
     ) -> Result<i64, WoopsaError> {
         let mut registration = Registration {
             id: self.next_id,
-            server_id: 0,
+            server_id: None,
+            reported: false,
+            retry_at: tokio::time::Instant::now(),
+            retry_delay: MIN_RETRY_DELAY,
             property_path: property_path.to_string(),
             monitor_interval,
             publish_interval,
         };
         let mut result = Self::subscribe(&self.client, self.channel_id, &registration).await;
         if matches!(result, Err(WoopsaError::InvalidSubscriptionChannel(_))) {
-            self.restore().await?;
+            self.reopen().await?;
             result = Self::subscribe(&self.client, self.channel_id, &registration).await;
         }
-        registration.server_id = result?;
+        registration.server_id = Some(result?);
         self.next_id += 1;
         self.registrations.push(registration);
         Ok(self.next_id - 1)
@@ -496,12 +575,13 @@ impl SubscriptionChannel {
         let Some(index) = self.registrations.iter().position(|r| r.id == id) else {
             return Ok(false);
         };
+        let Some(server_id) = self.registrations[index].server_id else {
+            self.registrations.remove(index);
+            return Ok(true);
+        };
         let args = HashMap::from([
             ("SubscriptionChannel".to_string(), integer(self.channel_id)),
-            (
-                "SubscriptionId".to_string(),
-                integer(self.registrations[index].server_id),
-            ),
+            ("SubscriptionId".to_string(), integer(server_id)),
         ]);
         let result = self
             .client
@@ -528,30 +608,78 @@ impl SubscriptionChannel {
     /// may be missing: the queue overflowed, or the server no longer knew the
     /// channel, e.g. after a restart. In that case the channel and its
     /// subscriptions have been restored. The next call resumes, starting with
-    /// the current values after a restart.
+    /// the current values after a restart. If the server refuses one of the
+    /// subscriptions, or a property does not answer, the error names it. It is
+    /// tried again after 5 seconds, later every minute.
+    ///
+    /// Dropping the future, e.g. in `select!`, loses no notifications. Give it
+    /// more time than a request takes, or no request will ever complete.
     pub async fn wait_notifications(&mut self) -> Result<Vec<Value>, WoopsaError> {
         let mut deadline = None;
         let mut delay = MIN_RECONNECT_DELAY;
         loop {
-            if let Some(loss) = self.unreported_loss.take() {
-                return Err(WoopsaError::notifications_lost(loss));
-            }
-            let error = match self.poll().await {
-                Err(WoopsaError::InvalidSubscriptionChannel(_)) => match self.restore().await {
-                    Ok(()) => continue,
-                    Err(error) => error,
-                },
-                Err(error) => error,
+            let mut error = match self.next_batch().await {
                 Ok(batch) => return Ok(batch),
+                Err(error) => error,
             };
+            if matches!(error, WoopsaError::InvalidSubscriptionChannel(_)) {
+                let proven = self.proven;
+                match self.reopen().await {
+                    Ok(()) if proven => continue,
+                    Ok(()) => self.pause().await,
+                    Err(e) => error = e,
+                }
+            }
             let now = tokio::time::Instant::now();
-            let deadline = *deadline.get_or_insert(now + self.reconnect_timeout);
-            if !matches!(error, WoopsaError::Connection(_)) || now + delay > deadline {
+            // `None`: so far in the future that it never comes
+            let deadline = *deadline.get_or_insert(now.checked_add(self.reconnect_timeout));
+            let expired = deadline.is_some_and(|deadline| now + delay > deadline);
+            let temporary = matches!(
+                error,
+                WoopsaError::Connection(_) | WoopsaError::InvalidSubscriptionChannel(_)
+            );
+            if !temporary || expired {
                 return Err(error);
             }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(MAX_RECONNECT_DELAY);
         }
+    }
+
+    async fn next_batch(&mut self) -> Result<Vec<Value>, WoopsaError> {
+        self.synchronize().await?;
+        if let Some(loss) = self.unreported_loss.take() {
+            return Err(WoopsaError::notifications_lost(loss));
+        }
+        let result = self.poll().await;
+        if matches!(result, Ok(_) | Err(WoopsaError::NotificationsLost(_))) {
+            self.proven = true;
+            self.reopen_delay = MIN_RECONNECT_DELAY;
+        }
+        match result {
+            // It would be the same batch every time. Registering again empties
+            // the queue and starts with the current values.
+            Err(WoopsaError::Other(why)) if why.starts_with(TOO_LARGE) => {
+                self.orphans
+                    .extend(self.registrations.iter().filter_map(|r| r.server_id));
+                self.register_all_again();
+                self.unreported_loss = Some(why.clone());
+                // Once more, so the current values alone are too large.
+                if !std::mem::take(&mut self.proven) {
+                    self.pause().await;
+                }
+                self.unreported_loss = None;
+                Err(WoopsaError::notifications_lost(why))
+            }
+            other => other,
+        }
+    }
+
+    /// Slows down what is repeated without success.
+    async fn pause(&mut self) {
+        let delay = self.reopen_delay;
+        self.reopen_delay = (delay * 2).min(MAX_RECONNECT_DELAY);
+        tokio::time::sleep(delay).await;
     }
 
     async fn poll(&mut self) -> Result<Vec<Value>, WoopsaError> {
@@ -578,49 +706,119 @@ impl SubscriptionChannel {
         if let Some(last) = batch.last().and_then(|n| n["Id"].as_i64()) {
             self.last_notification_id = last;
         }
-        // Drops what was still queued for an ended subscription.
         batch.retain_mut(|notification| {
-            let server_id = notification["SubscriptionId"].as_i64();
+            let Some(server_id) = notification["SubscriptionId"].as_i64() else {
+                return false;
+            };
             let registration = self
                 .registrations
                 .iter()
-                .find(|r| Some(r.server_id) == server_id);
+                .find(|r| r.server_id == Some(server_id));
             if let Some(registration) = registration {
                 notification["SubscriptionId"] = registration.id.into();
+            } else if !self.orphans.contains(&server_id) {
+                self.orphans.push(server_id);
             }
             registration.is_some()
         });
         Ok(batch)
     }
 
-    /// Opens a new channel with all subscriptions. Changes `self` only after
-    /// everything succeeded, so a failed or cancelled attempt can be repeated.
-    async fn restore(&mut self) -> Result<(), WoopsaError> {
-        let channel_id = Self::open(&self.client, self.queue_size).await?;
-        let mut loss = String::from("The server did not know the channel; it was opened again");
-        let mut restored = Vec::with_capacity(self.registrations.len());
-        for registration in &self.registrations {
-            match Self::subscribe(&self.client, channel_id, registration).await {
-                Ok(server_id) => restored.push(Registration {
-                    server_id,
-                    ..registration.clone()
-                }),
-                // The property itself is gone or no longer readable.
-                Err(e @ (WoopsaError::NotFound(_) | WoopsaError::InvalidOperation(_))) => {
-                    loss.push_str(&format!(
-                        "; subscription {} to {} ended: {e}",
-                        registration.id, registration.property_path
-                    ));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        self.channel_id = channel_id;
+    /// Opens a new channel; [`synchronize`](Self::synchronize) registers the
+    /// subscriptions on it.
+    async fn reopen(&mut self) -> Result<(), WoopsaError> {
+        self.channel_id = Self::open(&self.client, self.queue_size).await?;
         self.last_notification_id = 0;
-        self.registrations = restored;
-        self.unreported_loss = Some(loss);
+        self.proven = false;
+        self.orphans.clear();
+        self.register_all_again();
+        self.unreported_loss =
+            Some("The server did not know the channel; it was opened again".into());
         Ok(())
     }
+
+    fn register_all_again(&mut self) {
+        for registration in &mut self.registrations {
+            // An interrupted one keeps its pause: if it hangs, it would hold up
+            // the others on every new channel.
+            if registration.server_id.take().is_some() {
+                registration.reported = false;
+                registration.retry_at = tokio::time::Instant::now();
+                registration.retry_delay = MIN_RETRY_DELAY;
+            }
+        }
+    }
+
+    /// Makes the subscriptions on the server match `registrations`. A failed or
+    /// cancelled call is continued by the next one.
+    async fn synchronize(&mut self) -> Result<(), WoopsaError> {
+        while let Some(orphan) = self.orphans.last() {
+            let args = HashMap::from([
+                ("SubscriptionChannel".to_string(), integer(self.channel_id)),
+                ("SubscriptionId".to_string(), integer(*orphan)),
+            ]);
+            let result = self
+                .client
+                .invoke("/SubscriptionService/UnregisterSubscription", &args)
+                .await;
+            match result {
+                Err(error) if concerns_all(&error) => return Err(error),
+                // Any other error: it does not exist, which is the goal.
+                _ => {}
+            }
+            self.orphans.pop();
+        }
+        for registration in &mut self.registrations {
+            let now = tokio::time::Instant::now();
+            if registration.server_id.is_some() || registration.retry_at > now {
+                continue;
+            }
+            // Set in advance: if this call is cancelled, the next one goes on
+            // with the others instead of getting stuck here again.
+            registration.retry_at = now + registration.retry_delay;
+            match Self::subscribe(&self.client, self.channel_id, registration).await {
+                Ok(server_id) => registration.server_id = Some(server_id),
+                Err(error) if concerns_all(&error) => {
+                    registration.retry_at = now;
+                    return Err(error);
+                }
+                // Concerns this property only; the others must go on.
+                Err(error) => {
+                    registration.retry_at = tokio::time::Instant::now() + registration.retry_delay;
+                    registration.retry_delay = (registration.retry_delay * 2).min(MAX_RETRY_DELAY);
+                    if !std::mem::replace(&mut registration.reported, true) {
+                        let why = format!(
+                            "subscription {} to {} is interrupted: {error}",
+                            registration.id, registration.property_path
+                        );
+                        self.unreported_loss = Some(match self.unreported_loss.take() {
+                            Some(loss) => format!("{loss}; {why}"),
+                            None => why,
+                        });
+                    }
+                    if is_unanswered(&error) {
+                        // It took long enough: first fetch what the others have.
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether other subscriptions would fail with the same error.
+fn concerns_all(error: &WoopsaError) -> bool {
+    match error {
+        WoopsaError::Connection(_) => !is_unanswered(error),
+        WoopsaError::Unauthorized(_) | WoopsaError::InvalidSubscriptionChannel(_) => true,
+        _ => false,
+    }
+}
+
+/// The server took the request, but perhaps the getter of the property hangs.
+fn is_unanswered(error: &WoopsaError) -> bool {
+    matches!(error, WoopsaError::Connection(why) if why.starts_with(NO_ANSWER))
 }
 
 #[cfg(test)]

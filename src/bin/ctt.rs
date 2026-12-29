@@ -72,6 +72,8 @@ impl Ctt {
 struct Discovery {
     object: Option<String>,
     read_prop: Option<String>,
+    /// writable and of type Real
+    real_prop: Option<String>,
     write_prop: Option<String>,
     method: Option<String>,
 }
@@ -80,6 +82,7 @@ async fn discover(client: &WoopsaClient) -> Discovery {
     let mut discovery = Discovery {
         object: None,
         read_prop: None,
+        real_prop: None,
         write_prop: None,
         method: None,
     };
@@ -114,6 +117,14 @@ async fn discover(client: &WoopsaClient) -> Discovery {
                     .or_else(|| props.first());
                 if let Some(p) = pick.and_then(|p| p.get("Name")).and_then(Value::as_str) {
                     discovery.read_prop = Some(join(p));
+                }
+            }
+            if discovery.real_prop.is_none() {
+                let pick = props
+                    .iter()
+                    .find(|p| p["ReadOnly"] == false && p["Type"] == "Real");
+                if let Some(name) = pick.and_then(|p| p["Name"].as_str()) {
+                    discovery.real_prop = Some(join(name));
                 }
             }
             if discovery.write_prop.is_none() {
@@ -368,6 +379,8 @@ async fn main() {
     let res = client.read("/woopsa-ctt-missing-path").await;
     ctt.expect_not_found("read unknown path → 404 class", &res);
 
+    check_error_response(&mut ctt, &url, &credentials).await;
+
     // writing a value that does not parse as the declared type → 400 class
     if let Some(p) = &discovery.write_prop {
         let current = client.read(p).await.unwrap_or(WoopsaValue::null());
@@ -401,13 +414,17 @@ async fn main() {
     // -- 4. Envelope ----------------------------------------------------------
     println!("\n== 4. Value envelope ==");
     if let Some(p) = &discovery.read_prop {
-        // reading through the typed client validates envelope + Type field
+        // the typed client rejects a value that contradicts its Type field
         match client.read(p).await {
             Ok(_) => ctt.pass("read yields typed value (envelope parsed)"),
             Err(e) => ctt.fail("envelope parse", e),
         }
     } else {
         ctt.skip("envelope", "no property");
+    }
+    match &discovery.real_prop {
+        Some(p) => check_reals(&mut ctt, &client, p).await,
+        None => ctt.skip(REALS, "no writable Real property"),
     }
 
     // -- 5. MultiRequest -------------------------------------------------------
@@ -596,6 +613,69 @@ async fn service_call(
 /// The server accepted the request but did not answer in time.
 fn is_timeout(error: &WoopsaError) -> bool {
     matches!(error, WoopsaError::Connection(message) if message.contains("timed out"))
+}
+
+const REALS: &str = "Real values keep every digit on write and read";
+
+/// Numbers with 16 and 17 digits, which careless JSON parsers alter.
+async fn check_reals(ctt: &mut Ctt, client: &WoopsaClient, path: &str) {
+    let original = client.read(path).await;
+    let mut outcome = Ok(());
+    for number in [0.1, -943.3050469559873, 2.2790121708605243e+274, 5e-324] {
+        let sent = WoopsaValue::from(number);
+        let exact = |v: WoopsaValue| v.as_f64().is_ok_and(|v| v.to_bits() == number.to_bits());
+        for (verb, result) in [
+            ("write", client.write(path, &sent).await),
+            ("read", client.read(path).await),
+        ] {
+            match result {
+                Ok(value) if exact(value.clone()) => {}
+                other => outcome = Err(format!("{verb} {number:e}: {other:?}")),
+            }
+        }
+    }
+    if let Ok(original) = original {
+        let _ = client.write(path, &original).await;
+    }
+    match outcome {
+        Ok(()) => ctt.pass(REALS),
+        Err(detail) => ctt.fail(REALS, detail),
+    }
+}
+
+/// The error object of the specification, looked at without the client library.
+async fn check_error_response(ctt: &mut Ctt, url: &str, credentials: &Option<(String, String)>) {
+    const NAME: &str = "404 carries a JSON error object";
+    let request = async {
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+        if let Some(file) = std::env::var_os("WOOPSA_CA_FILE") {
+            let pem = std::fs::read(file)?;
+            builder = builder.tls_certs_only(reqwest::Certificate::from_pem_bundle(&pem)?);
+        }
+        let url = format!("{}/read/woopsa-ctt-missing-path", url.trim_end_matches('/'));
+        let mut request = builder.build()?.get(url);
+        if let Some((user, password)) = credentials {
+            request = request.basic_auth(user, Some(password));
+        }
+        let response = request.send().await?;
+        let status = response.status().as_u16();
+        Ok::<_, Box<dyn std::error::Error>>((status, response.text().await?))
+    };
+    match request.await {
+        Ok((404, body)) => {
+            let error: Value = serde_json::from_str(&body).unwrap_or_default();
+            let complete = error["Error"] == true
+                && error["Message"].is_string()
+                && error["Type"] == "WoopsaNotFoundException";
+            if complete {
+                ctt.pass(NAME);
+            } else {
+                ctt.fail(NAME, body);
+            }
+        }
+        Ok((status, body)) => ctt.fail(NAME, format!("HTTP {status}: {body}")),
+        Err(e) => ctt.fail(NAME, e),
+    }
 }
 
 /// Whether the root metadata lists `name`, either as a string or as an object.

@@ -6,13 +6,13 @@
 //! itself stays 200 (C# `WoopsaMultiRequestHandler`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use serde_json::{Value, json};
 
 use crate::error::WoopsaError;
 use crate::meta::{meta_result, value_result};
-use crate::node::{ArgumentInfo, WoopsaNode};
+use crate::node::{ArgumentInfo, MethodMeta, WoopsaNode};
 use crate::object::{MethodHandler, WoopsaObject};
 use crate::server::resolver::{Resolved, resolve};
 use crate::value::{WoopsaValue, WoopsaValueType};
@@ -26,8 +26,9 @@ pub const ARGUMENT_NAME: &str = "Requests";
 /// The handler resolves each embedded request against the finalized root —
 /// supplied lazily via a [`OnceLock`]-carrying Arc, because the finalized root
 /// contains this very method (the server publishes it right after composing
-/// the tree; see `crate::server::build_router`).
-pub fn attach(root: &mut WoopsaObject, state_root: Arc<OnceLock<Arc<dyn WoopsaNode>>>) {
+/// the tree; see `crate::server::build_router`). It is held weakly, otherwise
+/// the tree would keep itself alive after the server is dropped.
+pub fn attach(root: &mut WoopsaObject, state_root: Arc<OnceLock<Weak<dyn WoopsaNode>>>) {
     let handler: MethodHandler = Arc::new(move |args| {
         let requests_arg = args
             .get(ARGUMENT_NAME)
@@ -38,8 +39,8 @@ pub fn attach(root: &mut WoopsaObject, state_root: Arc<OnceLock<Arc<dyn WoopsaNo
         let requests = parse_requests(&requests_arg)?;
         let finalized = state_root
             .get()
-            .ok_or_else(|| WoopsaError::other("Server root not finalized"))?
-            .clone();
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| WoopsaError::other("Server root not available"))?;
         let responses = handle_requests(&finalized, &requests);
         WoopsaValue::from_json_value(Value::Array(responses))
     });
@@ -112,19 +113,46 @@ fn parse_requests(arg: &WoopsaValue) -> Result<Vec<MultiRequest>, WoopsaError> {
 
 /// Execute all embedded requests; failures become embedded error JSON.
 fn handle_requests(root: &Arc<dyn WoopsaNode>, requests: &[MultiRequest]) -> Vec<Value> {
-    requests
-        .iter()
-        .map(|request| match guarded(|| handle_one(root, request)) {
-            Ok(result) => json!({ "Id": request.id, "Result": result }),
-            Err(e) => json!({ "Id": request.id, "Result": e.to_json() }),
-        })
-        .collect()
+    let mut bytes = 0;
+    let mut handle = |request: &MultiRequest| {
+        let result = if bytes < MAX_RESPONSE_BYTES {
+            guarded(|| handle_one(root, request)).unwrap_or_else(|e| e.to_json())
+        } else {
+            WoopsaError::invalid_operation("Not executed: the MultiRequest response is too large")
+                .to_json()
+        };
+        bytes += text_bytes(&result);
+        json!({ "Id": request.id, "Result": result })
+    };
+    requests.iter().map(&mut handle).collect()
+}
+
+/// A short request can ask for the same long text many times. Requests after
+/// this much data are answered with an error instead of being executed.
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Approximate size of `json` on the wire.
+fn text_bytes(json: &Value) -> usize {
+    match json {
+        Value::String(text) => text.len(),
+        Value::Array(entries) => entries.iter().map(text_bytes).sum(),
+        Value::Object(fields) => fields.iter().map(|(k, v)| k.len() + text_bytes(v)).sum(),
+        _ => 8,
+    }
+}
+
+/// [`guarded`] on a thread that may block: getters, setters and methods are
+/// synchronous user code and must not hold up the async workers.
+pub(super) async fn guarded_blocking(
+    run: impl FnOnce() -> Result<Value, WoopsaError> + Send + 'static,
+) -> Result<Value, WoopsaError> {
+    tokio::task::spawn_blocking(move || guarded(run))
+        .await
+        .unwrap_or_else(|e| Err(WoopsaError::other(format!("Request aborted: {e}"))))
 }
 
 /// Run user code (getters, setters, methods); a panic becomes an error response.
-pub(super) fn guarded(
-    run: impl FnOnce() -> Result<Value, WoopsaError>,
-) -> Result<Value, WoopsaError> {
+fn guarded(run: impl FnOnce() -> Result<Value, WoopsaError>) -> Result<Value, WoopsaError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
         .unwrap_or_else(|_| Err(WoopsaError::other("The server code panicked")))
 }
@@ -173,6 +201,11 @@ pub(super) fn handle_write(
             let meta = node
                 .property_meta(property)
                 .ok_or_else(|| WoopsaError::not_found(path.to_string()))?;
+            if meta.read_only {
+                return Err(WoopsaError::invalid_operation(format!(
+                    "Cannot write a read-only Woopsa property {property}"
+                )));
+            }
             let text = json_to_wire_text(&value, meta.value_type);
             let checked = WoopsaValue::new_checked(&text, meta.value_type)?;
             Ok(value_result(&node.write_property(property, checked)?))
@@ -181,6 +214,37 @@ pub(super) fn handle_write(
             "Cannot write value of a non-WoopsaProperty for path {path}"
         ))),
     }
+}
+
+/// Checks the arguments of a call and converts them to their declared types.
+pub(super) fn bind_arguments(
+    meta: &MethodMeta,
+    arguments: &HashMap<String, Value>,
+) -> Result<HashMap<String, WoopsaValue>, WoopsaError> {
+    if arguments.len() > meta.argument_infos.len() {
+        return Err(WoopsaError::invalid_operation(format!(
+            "Wrong argument count for method {}",
+            meta.name
+        )));
+    }
+    let mut bound = HashMap::new();
+    for arg in &meta.argument_infos {
+        let raw = arguments
+            .get(&arg.name)
+            .ok_or_else(|| {
+                WoopsaError::invalid_operation(format!(
+                    "Missing argument {} for method {}",
+                    arg.name, meta.name
+                ))
+            })?
+            .clone();
+        let text = json_to_wire_text(&raw, arg.value_type);
+        bound.insert(
+            arg.name.clone(),
+            WoopsaValue::new_checked(&text, arg.value_type)?,
+        );
+    }
+    Ok(bound)
 }
 
 pub(super) fn handle_invoke(
@@ -193,28 +257,7 @@ pub(super) fn handle_invoke(
             let meta = node
                 .method_meta(method)
                 .ok_or_else(|| WoopsaError::not_found(path.to_string()))?;
-            if arguments.len() > meta.argument_infos.len() {
-                return Err(WoopsaError::invalid_operation(format!(
-                    "Wrong argument count for method {method}"
-                )));
-            }
-            let mut bound = HashMap::new();
-            for arg in &meta.argument_infos {
-                let raw = arguments
-                    .get(&arg.name)
-                    .ok_or_else(|| {
-                        WoopsaError::invalid_operation(format!(
-                            "Missing argument {} for method {method}",
-                            arg.name
-                        ))
-                    })?
-                    .clone();
-                let text = json_to_wire_text(&raw, arg.value_type);
-                bound.insert(
-                    arg.name.clone(),
-                    WoopsaValue::new_checked(&text, arg.value_type)?,
-                );
-            }
+            let bound = bind_arguments(&meta, arguments)?;
             let result = node.invoke_method(method, &bound)?;
             // void methods return no data: a bare `null`, without an envelope
             if result.value_type() == WoopsaValueType::Null {

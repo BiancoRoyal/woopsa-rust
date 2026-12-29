@@ -4,7 +4,7 @@ use std::io;
 use std::sync::Arc;
 
 use axum::Router;
-use axum_server::tls_rustls::RustlsConfig;
+use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -38,14 +38,13 @@ pub async fn serve_tls(
         .with_no_client_auth()
         .with_single_cert(chain, key)
         .map_err(invalid)?;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
-    axum_server::from_tcp_rustls(
-        listener.into_std()?,
-        RustlsConfig::from_config(Arc::new(config)),
-    )?
-    .serve(router.into_make_service())
-    .await
+    let tls = RustlsAcceptor::new(RustlsConfig::from_config(Arc::new(config)))
+        .acceptor(super::connection::Acceptor);
+    super::with_limits(axum_server::from_tcp(listener.into_std()?)?.acceptor(tls))
+        .serve(router.into_make_service())
+        .await
 }
 
 /// Generate a self-signed certificate for the given DNS names or IP addresses;

@@ -78,7 +78,7 @@ serve_tls(listener, router, &key, &certificate_chain).await?;
 
 `AuthConfig::check` takes a closure for several users or your own password
 store. Basic credentials are readable on the wire, so use them only with HTTPS
-or in a trusted network. `axum::serve` behind a reverse proxy that terminates
+or in a trusted network. `serve_http` behind a reverse proxy that terminates
 TLS works as well.
 
 The client always verifies certificates. For a private CA or a self-signed
@@ -109,14 +109,14 @@ woopsa = { version = "0.3", features = ["server"] }
 
 ```rust,no_run
 use woopsa::object::WoopsaObject;
-use woopsa::server::{build_router, SubscriptionConfig};
+use woopsa::server::{SubscriptionConfig, build_router, serve_http};
 
 # async fn go() -> Result<(), Box<dyn std::error::Error>> {
 let mut root = WoopsaObject::root();
 // … build your tree …
 let (state, router) = build_router(root, SubscriptionConfig::default(), true, true);
 let listener = tokio::net::TcpListener::bind("0.0.0.0:8081").await?;
-axum::serve(listener, router).await?;
+serve_http(listener, router).await?;
 # Ok(())
 # }
 ```
@@ -163,6 +163,43 @@ loop {
 }
 # }
 ```
+
+## Misbehaving clients and slow getters
+
+The server is meant to run for months next to a machine, so one client or one
+slow getter must not stop the others:
+
+| Limit | Default | Changed by |
+|---|---|---|
+| Subscription channels | 10 000 | `SubscriptionConfig::max_channels` |
+| Subscriptions | 100 000 | `SubscriptionConfig::max_subscriptions` |
+| Memory for queued values | 256 MiB, then values are dropped and reported as lost | `SubscriptionConfig::max_memory` |
+| … of one channel | 32 MiB | `SubscriptionConfig::max_channel_memory` |
+| Request body | 2 MB, received within 60 s | |
+| Answer of a `MultiRequest` | 16 MiB, later requests are not executed | |
+| Clients that send no complete request, or read no answer | closed after 30 s, or 60 s | use `serve_http` or `serve_tls` |
+| Client: time per request | 60 s | `WoopsaClient::with_request_timeout` |
+| Client: size of an answer | 64 MiB | `WoopsaClient::with_max_response_size`, at least 17 MiB for subscriptions |
+
+- Getters, setters and methods may block; they run on threads of their own.
+  tokio provides 512 of them, and subscriptions use at most 256. A getter that
+  never returns occupies its thread for good, so give device access a timeout.
+  If more than 256 subscribed getters hang at the same time, all notifications
+  wait until one of them returns.
+- Waiting clients need no thread.
+- Browsers may only write and invoke from pages of the same origin. Allow others
+  with `allow_origins(router, ["https://hmi.example"])`. A reverse proxy must
+  forward the original `Host` header, or its public address must be listed.
+- Without authentication, anyone who reaches the server can operate the machine,
+  including websites that redirect their own name to it (DNS rebinding). Use
+  `AuthConfig` unless the network is closed.
+- A page of the same host may write over HTTPS although it was loaded over plain
+  HTTP. Do not serve pages over HTTP next to it.
+- The server speaks HTTP/1.1.
+- The number of connections is not limited; the operating system or a reverse
+  proxy has to do that.
+- The client never follows redirects, because they could lead a write command
+  or the credentials to another server.
 
 ## Protocol coverage
 

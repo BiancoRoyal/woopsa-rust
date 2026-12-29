@@ -15,9 +15,9 @@ include = ["/src", "/examples", "/tests", "/docs", "/README.md", "/LICENSE"]
 
 [features]
 default = []
-server = ["dep:axum", "dep:hyper", "dep:http-body-util", "dep:tokio", "dep:serde_json", "dep:form_urlencoded", "dep:base64"]
+server = ["dep:axum", "dep:axum-server", "dep:hyper", "dep:http-body-util", "dep:tokio", "dep:serde_json", "dep:form_urlencoded", "dep:base64"]
 client = ["dep:reqwest", "dep:tokio", "dep:serde_json", "dep:form_urlencoded", "dep:base64"]
-tls = ["server", "dep:axum-server", "dep:rustls", "dep:rcgen"]
+tls = ["server", "axum-server/tls-rustls", "dep:rustls", "dep:rcgen"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -26,24 +26,25 @@ thiserror = "2"
 
 # server
 axum = { version = "0.8", optional = true }
+axum-server = { version = "0.9", optional = true }
 hyper = { version = "1", optional = true, features = ["http1"] }
 http-body-util = { version = "0.1", optional = true }
 tokio = { version = "1", optional = true, features = ["rt", "rt-multi-thread", "time", "sync", "macros", "net"] }
-serde_json = { version = "1", optional = true, features = ["preserve_order"] }
+serde_json = { version = "1", optional = true, features = ["float_roundtrip", "preserve_order"] }
 form_urlencoded = { version = "1", optional = true }
 base64 = { version = "0.23", optional = true }
 
 # tls (server-side https)
-axum-server = { version = "0.9", optional = true, features = ["tls-rustls"] }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rcgen = { version = "0.14", optional = true, default-features = false, features = ["aws_lc_rs", "pem"] }
 
 # client
-reqwest = { version = "0.13", optional = true, default-features = false, features = ["charset", "form", "http2", "json", "rustls", "system-proxy"] }
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["form", "http2", "json", "rustls", "system-proxy"] }
 
 [dev-dependencies]
+axum = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 reqwest = { version = "0.13", default-features = false, features = ["form", "json"] }
 
@@ -96,6 +97,11 @@ required-features = ["server", "client"]
 name = "tls"
 path = "tests/tls.rs"
 required-features = ["tls", "client"]
+
+[[test]]
+name = "hardening"
+path = "tests/hardening.rs"
+required-features = ["server", "client"]
 
 [[test]]
 name = "reconnect"

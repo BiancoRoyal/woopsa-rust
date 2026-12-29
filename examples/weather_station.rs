@@ -180,7 +180,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         println!("Serving … press Ctrl+C to stop.");
         match certificate_file {
-            None => axum::serve(listener, router).await?,
+            None => woopsa::server::serve_http(listener, router).await?,
             #[cfg(feature = "tls")]
             Some(file) => {
                 let names = ["localhost", "127.0.0.1"];

@@ -20,19 +20,30 @@ struct Server {
     runtime: Option<tokio::runtime::Runtime>,
     address: SocketAddr,
     a: Arc<AtomicI64>,
+    /// The different values of `A` that were read.
+    read: Arc<Mutex<Vec<i64>>>,
 }
 
 impl Server {
     /// Publishes `A` (settable), and `B`, which is always `A` + 1000.
     fn start(address: &str, a: i64, with_b: bool) -> Self {
         let a = Arc::new(AtomicI64::new(a));
+        let read = Arc::new(Mutex::new(Vec::new()));
         let mut root = WoopsaObject::root();
         let mut add = |name: &str, offset: i64| {
             let value = Arc::clone(&a);
+            let read = Arc::clone(&read);
             root.add_property_readonly(
                 name,
                 WoopsaValueType::Integer,
-                Box::new(move || (value.load(Ordering::SeqCst) + offset).into()),
+                Box::new(move || {
+                    let value = value.load(Ordering::SeqCst);
+                    let mut read = read.lock().unwrap();
+                    if read.last() != Some(&value) {
+                        read.push(value);
+                    }
+                    (value + offset).into()
+                }),
             );
         };
         add("A", 0);
@@ -46,12 +57,13 @@ impl Server {
         runtime.spawn(async move {
             let (_state, router) = build_router(root, SubscriptionConfig::default(), true, true);
             let listener = TcpListener::from_std(listener).unwrap();
-            axum::serve(listener, router).await.unwrap();
+            woopsa::server::serve_http(listener, router).await.unwrap();
         });
         Server {
             runtime: Some(runtime),
             address,
             a,
+            read,
         }
     }
 
@@ -197,7 +209,10 @@ async fn a_property_that_disappeared_is_named_and_the_others_continue() {
         .await
         .unwrap();
     let loss = channel.wait_notifications().await.unwrap_err().to_string();
-    assert!(loss.contains("subscription 1 to /B ended"), "{loss}");
+    assert!(
+        loss.contains("subscription 1 to /B is interrupted"),
+        "{loss}"
+    );
     assert_eq!(receive_until(&mut channel, 2).await, [2]);
 }
 
@@ -255,7 +270,8 @@ async fn nothing_is_lost_or_repeated_when_connections_break() {
     });
     let received = receive_until(&mut channel, 100).await;
     changes.await.unwrap();
-    assert_eq!(received, (0..=100).collect::<Vec<_>>());
+    assert_eq!(received, *server.read.lock().unwrap());
+    assert!(received.len() > 50, "{received:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -7,15 +7,18 @@
 //! HTTPS.
 
 pub mod auth;
+mod connection;
 pub mod multirequest;
 pub mod resolver;
 pub mod routes;
+mod sampling;
 pub mod subscription;
 #[cfg(feature = "tls")]
 mod tls;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::Router;
 
@@ -26,7 +29,7 @@ use crate::value::WoopsaValue;
 
 pub use auth::AuthConfig;
 pub use resolver::{Resolved, resolve};
-pub use routes::WoopsaServerState;
+pub use routes::{WoopsaServerState, allow_origins};
 pub use subscription::{
     SubscriptionConfig, SubscriptionService, build as build_subscription_service,
 };
@@ -135,7 +138,7 @@ pub fn build_router(
         extensions.add_item(Arc::new(engine_object));
     }
 
-    let published_root: Arc<OnceLock<Arc<dyn WoopsaNode>>> = Arc::new(OnceLock::new());
+    let published_root: Arc<OnceLock<std::sync::Weak<dyn WoopsaNode>>> = Arc::new(OnceLock::new());
     if with_multi_request {
         multirequest::attach(&mut extensions, Arc::clone(&published_root));
     }
@@ -144,11 +147,12 @@ pub fn build_router(
         user: user_tree,
         extensions,
     });
-    let _ = published_root.set(Arc::clone(&root_arc));
+    let _ = published_root.set(Arc::downgrade(&root_arc));
 
     let state = Arc::new(WoopsaServerState {
         root: root_arc,
         subscription: engine,
+        subscription_published: with_subscription,
     });
     let router = routes::router(Arc::clone(&state));
     (state, router)
@@ -161,6 +165,34 @@ pub async fn serve(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_state, router) = build_router(user_root, SubscriptionConfig::default(), true, true);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router).await?;
+    serve_http(listener, router).await?;
     Ok(())
+}
+
+/// Serve `router` over plain HTTP on `listener`.
+///
+/// Unlike `axum::serve` it closes connections on which no complete request
+/// header arrives within 30 seconds, or whose client reads nothing for 60
+/// seconds, so stalled clients cannot pile up. Speaks HTTP/1.1.
+pub async fn serve_http(listener: tokio::net::TcpListener, router: Router) -> std::io::Result<()> {
+    with_limits(axum_server::from_tcp(listener.into_std()?)?.acceptor(connection::Acceptor))
+        .serve(router.into_make_service())
+        .await
+}
+
+/// How long a client may take to send the header of its next request.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn with_limits<Address: axum_server::Address, Acceptor>(
+    mut server: axum_server::Server<Address, Acceptor>,
+) -> axum_server::Server<Address, Acceptor> {
+    server
+        .http_builder()
+        .http1()
+        .header_read_timeout(HEADER_READ_TIMEOUT);
+    // With HTTP/2 a single connection could hold a hundred unread answers
+    // without ever stalling, which `Connection` could not notice.
+    server
+        .http1_only()
+        .first_request_timeout(HEADER_READ_TIMEOUT)
 }

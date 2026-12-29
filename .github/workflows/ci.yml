@@ -26,6 +26,12 @@ jobs:
         run: cargo clippy -- -D warnings
       - name: Clippy (all features)
         run: cargo clippy --all-features --all-targets -- -D warnings
+      - name: Clippy (each feature alone)
+        shell: bash
+        run: |
+          for feature in "" server client tls; do
+            cargo clippy --no-default-features --features "$feature" --all-targets -- -D warnings
+          done
       - name: Test (default features)
         run: cargo test
       - name: Test (all features)

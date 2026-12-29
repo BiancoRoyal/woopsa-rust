@@ -30,6 +30,7 @@ stay interoperable with all references.
 | `meta` always lists `Items`, `Properties`, `Methods` | ✅ | ✅ | not checked |
 | Error description in the HTTP status text | ✅ (ASCII, ≤ 200 characters) | ✅ | ✅ |
 | Date without time or seconds (ECMAScript 5.1) | ✅ | not checked | not checked |
+| Reals keep all digits on every path | ✅ `reals_and_time_spans_keep_every_bit` | ✅ (checked with four values) | ✅ (checked with four values) |
 | Number formatting | serde_json emits `25.0` for whole f64 | emits `25` | emits `25` |
 | TimeStamp fractional digits | 6 (micros) | 7 (ticks) | variable |
 | DateTime round-trip | ✅ both sides parse each other | ✅ | ✅ |
@@ -77,6 +78,18 @@ timeout callback does not complete the HTTP response). The Rust client's
 per-request timeout (`WoopsaClient::with_request_timeout`) guards against it;
 the CTT classifies the resulting timeout as SKIP (server deviation),
 not FAIL.
+
+Known limits of the protocol and of this crate:
+
+- If the answer that reports a loss is itself lost while the client's last id is
+  0, the repeated call acknowledges the loss unseen. The protocol cannot tell
+  the two cases apart.
+- After a loss was acknowledged, notifications that were delivered before but
+  not acknowledged arrive again.
+- `NaN` and infinite reals have no JSON number. The client reports them as an
+  error instead of a value.
+- Time stamps after 9999-12-30T22:00:00Z, such as `DateTime.MaxValue` of .NET,
+  are rejected.
 
 ## Authentication
 

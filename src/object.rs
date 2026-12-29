@@ -175,9 +175,7 @@ impl WoopsaNode for WoopsaObject {
     fn read_property(&self, name: &str) -> Result<WoopsaValue, WoopsaError> {
         match self.properties.iter().find(|p| p.meta.name == name) {
             Some(p) => Ok((p.getter)()),
-            None => Err(WoopsaError::not_found(format!(
-                "Woopsa property not found : {name}"
-            ))),
+            None => Err(WoopsaError::not_found(name)),
         }
     }
 
@@ -189,9 +187,7 @@ impl WoopsaNode for WoopsaObject {
                     "Cannot write a read-only Woopsa property {name}"
                 ))),
             },
-            None => Err(WoopsaError::not_found(format!(
-                "Woopsa property not found : {name}"
-            ))),
+            None => Err(WoopsaError::not_found(name)),
         }
     }
 
@@ -210,9 +206,7 @@ impl WoopsaNode for WoopsaObject {
     ) -> Result<WoopsaValue, WoopsaError> {
         match self.methods.iter().find(|m| m.meta.name == name) {
             Some(m) => (m.handler)(arguments),
-            None => Err(WoopsaError::not_found(format!(
-                "Woopsa method not found : {name}"
-            ))),
+            None => Err(WoopsaError::not_found(name)),
         }
     }
 }

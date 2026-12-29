@@ -6,6 +6,7 @@
 //! against a socket that records what was sent.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -138,7 +139,7 @@ async fn serve_with(config: SubscriptionConfig, subscriptions: bool, multi: bool
     let (_state, router) = build_router(tree(), config, subscriptions, multi);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await });
+    tokio::spawn(async move { woopsa::server::serve_http(listener, router).await });
     format!("http://{addr}/woopsa")
 }
 
@@ -614,22 +615,28 @@ mod verbs_read_write_invoke {
     /// the property adjusts it.
     #[tokio::test]
     async fn write_replies_with_the_applied_value() {
+        let percent = Arc::new(AtomicI64::new(7));
+        let reader = Arc::clone(&percent);
         let mut root = WoopsaObject::root();
         root.add_property(
             "Percent",
             WoopsaValueType::Integer,
-            Box::new(|| 100i64.into()),
-            Box::new(|v| Ok(v.as_i64()?.clamp(0, 100).into())),
+            Box::new(move || reader.load(Ordering::SeqCst).into()),
+            Box::new(move |v| {
+                percent.store(v.as_i64()?.clamp(0, 100), Ordering::SeqCst);
+                Ok(percent.load(Ordering::SeqCst).into())
+            }),
         );
         let (_state, router) = build_router(root, SubscriptionConfig::default(), true, true);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/woopsa", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        tokio::spawn(async move { woopsa::server::serve_http(listener, router).await });
         let (_, body) = post(&base, "/write/Percent", &[("value", "250")]).await;
         assert_eq!(body, json!({"Value": 100, "Type": "Integer"}));
         let client = WoopsaClient::new(&base).unwrap();
         let applied = client.write("/Percent", &(-5i64).into()).await.unwrap();
         assert_eq!(applied.as_i64().unwrap(), 0);
+        assert_eq!(client.read("/Percent").await.unwrap(), applied);
     }
 
     /// "The server replies with the return value of the function".
@@ -778,7 +785,7 @@ mod error_handling {
         let router = axum::Router::new().fallback(answer);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/woopsa", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        tokio::spawn(async move { woopsa::server::serve_http(listener, router).await });
         let error = WoopsaClient::new(&base).unwrap().read("/Oven").await;
         let text = error.unwrap_err().to_string();
         assert!(
@@ -1172,7 +1179,7 @@ mod subscription_service {
         let (_state, router) = build_router(root, SubscriptionConfig::default(), false, false);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/woopsa", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        tokio::spawn(async move { woopsa::server::serve_http(listener, router).await });
 
         let client = WoopsaClient::new(&base).unwrap();
         let mut channel = SubscriptionChannel::create(&client, 5).await.unwrap();

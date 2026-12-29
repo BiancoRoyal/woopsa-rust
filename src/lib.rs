@@ -66,7 +66,7 @@
 //!
 //! let (state, router) = build_router(root, SubscriptionConfig::default(), true, true);
 //! let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-//! axum::serve(listener, router).await?;
+//! woopsa::server::serve_http(listener, router).await?;
 //! # Ok(())
 //! # }
 //! ```

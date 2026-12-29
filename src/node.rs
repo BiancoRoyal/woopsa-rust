@@ -46,7 +46,8 @@ pub struct MethodMeta {
 
 /// Type of a property getter closure.
 pub type Getter = Box<dyn Fn() -> WoopsaValue + Send + Sync>;
-/// Type of a property setter closure.
+/// Type of a property setter closure. Returns the value that was applied, e.g.
+/// the clamped one: the client receives it as the answer to `write`.
 pub type Setter = Box<dyn Fn(WoopsaValue) -> Result<WoopsaValue, WoopsaError> + Send + Sync>;
 
 /// The collapsed WOOPSA object-model contract.

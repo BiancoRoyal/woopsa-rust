@@ -55,7 +55,7 @@ async fn spawn(config: SubscriptionConfig) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+        let _ = woopsa::server::serve_http(listener, router).await;
     });
     Server {
         base: format!("http://{addr}/woopsa"),
@@ -325,10 +325,10 @@ fn registering_outside_a_runtime_is_an_error() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let server = runtime.block_on(spawn(fast()));
     let service = &server.state.subscription;
-    let ch = service.create_channel(5);
+    let ch = service.create_channel(5).unwrap();
     let interval = Duration::from_millis(10);
     let result = service.register(ch, "Device/Level", interval, interval);
     assert!(matches!(result, Err(WoopsaError::Other(_))));
     // … and leaves the service usable
-    assert!(service.wait_notification_blocking(ch, 0).is_ok());
+    assert!(service.poll_notifications(ch, 0).is_ok());
 }
