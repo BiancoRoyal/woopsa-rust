@@ -74,7 +74,11 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.runtime.take().unwrap().shutdown_background();
+        let runtime = self.runtime.take().unwrap();
+        // Waits, or the server may still answer for a moment. On a thread of its
+        // own, because the tests run inside of a runtime.
+        let ended = std::thread::spawn(move || runtime.shutdown_timeout(Duration::from_secs(5)));
+        ended.join().unwrap();
     }
 }
 
