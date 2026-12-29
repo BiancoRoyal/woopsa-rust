@@ -171,20 +171,12 @@ loop {
 The server is meant to run for months next to a machine, so one client or one
 slow getter must not stop the others:
 
-| Limit | Default | Changed by |
-|---|---|---|
-| Subscription channels | 10 000 | `SubscriptionConfig::max_channels` |
-| Subscriptions | 100 000 | `SubscriptionConfig::max_subscriptions` |
-| Memory for queued values | 256 MiB, then values are dropped and reported as lost | `SubscriptionConfig::max_memory` |
-| … of one channel | 32 MiB | `SubscriptionConfig::max_channel_memory` |
-| Request body | 2 MB, received within 60 s | |
-| Answer of a `MultiRequest` | 16 MiB, later requests are not executed | |
-| Clients that send no complete request, or read no answer | closed after 30 s, or 60 s | use `serve_http` or `serve_tls` |
-| Levels of a `JsonData` property | written 100, read 120 | |
-| Comment of a command for a job order | the first 1 KiB is kept | |
-| Client: time per request | 60 s | `WoopsaClient::with_request_timeout` |
-| Client: size of an answer | 64 MiB | `WoopsaClient::with_max_response_size`, at least 17 MiB for subscriptions |
-
+- Connections, requests, subscriptions, their memory and all times are limited.
+  The defaults work without any setting; `ServerLimits`, `SubscriptionConfig` and
+  the methods of `WoopsaClient` change them.
+- **[docs/LIMITS.md](docs/LIMITS.md) lists every limit with its default, a
+  suggested range and the reason.** Look at it if clients are not trusted, or if
+  the server runs on a small computer.
 - Dropping the future of `serve_http` or `serve_tls`, for example in `select!`
   with `tokio::signal::ctrl_c()`, stops the server and closes all connections.
   After that, no command is begun any more, not even the rest of a
@@ -215,11 +207,6 @@ slow getter must not stop the others:
 - A page of the same host may write over HTTPS although it was loaded over plain
   HTTP. Do not serve pages over HTTP next to it.
 - The server speaks HTTP/1.1.
-- The number of connections is not limited; the operating system or a reverse
-  proxy has to do that. When they are used up, those that exist go on; new ones
-  are accepted again when the silent ones have been closed after 30 s.
-- Every subscription costs processor time, at most 200 readings per second. Lower
-  `SubscriptionConfig::max_subscriptions` if clients are not trusted.
 - The client never follows redirects, because they could lead a write command
   or the credentials to another server.
 - The client uses the proxy that the environment names (`HTTP_PROXY` and others).

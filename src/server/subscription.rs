@@ -70,6 +70,11 @@ pub struct SubscriptionConfig {
     /// The same for a single channel, so that a client that does not fetch its
     /// notifications cannot use up the memory of the others. Default: 32 MiB.
     pub max_channel_memory: usize,
+    /// Subscriptions that want shorter intervals get this one. The processor
+    /// time that clients can cause is about `max_subscriptions` divided by it;
+    /// a core manages several 100 000 readings of simple getters per second.
+    /// Default and least: 5 ms.
+    pub min_interval: Duration,
 }
 
 impl Default for SubscriptionConfig {
@@ -83,6 +88,7 @@ impl Default for SubscriptionConfig {
             max_subscriptions: 100_000,
             max_memory: 256 * 1024 * 1024,
             max_channel_memory: 32 * 1024 * 1024,
+            min_interval: MIN_INTERVAL,
         }
     }
 }
@@ -627,9 +633,10 @@ impl SubscriptionService {
         publish_pending(&mut inner, channel_id, id);
         drop(inner);
         if let (Some(runtime), Some(target)) = (runtime, target) {
+            let least = self.config.min_interval.clamp(MIN_INTERVAL, MAX_INTERVAL);
             let monitor =
-                (!last_published_only).then(|| monitor_interval.clamp(MIN_INTERVAL, MAX_INTERVAL));
-            let publish = publish_interval.clamp(MIN_INTERVAL, MAX_INTERVAL);
+                (!last_published_only).then(|| monitor_interval.clamp(least, MAX_INTERVAL));
+            let publish = publish_interval.clamp(least, MAX_INTERVAL);
             self.sampler.add(&runtime, target, monitor, publish);
         }
         Ok(id)

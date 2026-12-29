@@ -159,7 +159,7 @@ pub trait JobProvider: Send + Sync {
     fn events(&self) -> Arc<EventLog>;
 }
 
-/// All orders together, so that every client can read `JobOrderList`.
+/// Default for all orders together.
 const MAX_BYTES: usize = 16 << 20;
 const REASON: &str = "ReasonForStateChange";
 /// Bytes of a comment that are kept. Responses do not count for `MAX_BYTES`.
@@ -206,6 +206,7 @@ pub struct JobManagement {
     events: Arc<EventLog>,
     capabilities: JobCapabilities,
     acceptance: Option<Acceptance>,
+    max_size: usize,
 }
 
 impl fmt::Debug for JobManagement {
@@ -349,7 +350,18 @@ impl JobManagement {
             events: Arc::default(),
             capabilities,
             acceptance: None,
+            max_size: MAX_BYTES,
         }
+    }
+
+    /// Bytes that all orders together may have as JSON; an order that does not
+    /// fit is refused with [`ReturnStatus::UNABLE_TO_ACCEPT`]. Clients read them
+    /// all at once, so stay below the size of an answer that they accept, for
+    /// `WoopsaClient` 64 MiB. Default: 16 MiB.
+    #[must_use]
+    pub fn with_max_size(mut self, bytes: usize) -> Self {
+        self.max_size = bytes;
+        self
     }
 
     /// Decides which orders are accepted, for `Store`, `StoreAndStart` and
@@ -453,7 +465,7 @@ impl JobManagement {
         }
         let size = order.to_json().to_string().len();
         let mut inner = self.lock();
-        let too_big = inner.size_without(&order.job_order_id) + size > MAX_BYTES;
+        let too_big = inner.size_without(&order.job_order_id) + size > self.max_size;
         let received = inner.version;
         let existing = inner.find(&order.job_order_id);
         let state = match command {

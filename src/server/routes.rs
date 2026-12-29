@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use crate::error::WoopsaError;
 use crate::node::WoopsaNode;
 use crate::path::path_segments;
+use crate::server::ServerLimits;
 use crate::server::auth::Authenticated;
 use crate::server::multirequest::{
     Source, bind_arguments, guarded_blocking, handle_invoke, handle_meta, handle_read, handle_write,
@@ -248,7 +249,9 @@ impl<S: Send + Sync> FromRequest<S> for Form {
                  allow_origins",
             )));
         }
-        read_body(request.into_limited_body())
+        let timeout = request.extensions().get::<BodyTimeout>();
+        let timeout = timeout.map_or(ServerLimits::default().body_timeout, |timeout| timeout.0);
+        read_body(request.into_limited_body(), timeout)
             .await
             .map(|body| Form(parse_form(&body)))
             .map_err(error_response)
@@ -259,10 +262,18 @@ impl<S: Send + Sync> FromRequest<S> for Form {
 const MAX_DISCARD_TIME: Duration = Duration::from_secs(10);
 
 /// How long a client may take to send the body of a request.
-const MAX_BODY_TIME: Duration = Duration::from_secs(60);
+#[derive(Clone, Copy)]
+struct BodyTimeout(Duration);
 
-async fn read_body(body: Body) -> Result<Vec<u8>, WoopsaError> {
-    tokio::time::timeout(MAX_BODY_TIME, collect_body(body))
+/// Applies those limits that concern a request.
+pub(super) fn with_limits(router: Router, limits: &ServerLimits) -> Router {
+    router
+        .layer(DefaultBodyLimit::max(limits.max_request_size))
+        .layer(axum::Extension(BodyTimeout(limits.body_timeout)))
+}
+
+async fn read_body(body: Body, timeout: Duration) -> Result<Vec<u8>, WoopsaError> {
+    tokio::time::timeout(timeout, collect_body(body))
         .await
         .unwrap_or_else(|_| {
             Err(WoopsaError::invalid_operation(
@@ -413,9 +424,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_body_that_does_not_arrive_is_given_up() {
         let started = tokio::time::Instant::now();
-        let error = read_body(Body::new(Silent)).await.unwrap_err();
+        let error = read_body(Body::new(Silent), Duration::from_secs(60))
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("in time"), "{error}");
-        assert_eq!(started.elapsed().as_secs(), MAX_BODY_TIME.as_secs());
+        assert_eq!(started.elapsed().as_secs(), 60);
     }
 
     #[test]

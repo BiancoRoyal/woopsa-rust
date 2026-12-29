@@ -14,6 +14,9 @@ Implements the WOOPSA specification 1.2.1 completely.
 - `serve_http` closes stalled connections; limits for channels, subscriptions,
   memory, and the size of responses
 - `WoopsaClient::without_proxy`
+- `ServerLimits` for connections, times and the size of requests, with
+  `serve_http_with` and `serve_tls_with`; `SubscriptionConfig::min_interval`;
+  `JobManagement::with_max_size`. `docs/LIMITS.md` suggests values and says why.
 
 ### Changed for users of 0.3
 

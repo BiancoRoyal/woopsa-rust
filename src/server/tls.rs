@@ -2,12 +2,18 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+use super::ServerLimits;
+
+/// Two round trips, so much less than a request may need.
+const MAX_HANDSHAKE_TIME: Duration = Duration::from_secs(10);
 
 fn invalid(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
@@ -23,6 +29,25 @@ pub async fn serve_tls(
     router: Router,
     private_key_pem: &[u8],
     certificate_chain_pem: &[u8],
+) -> io::Result<()> {
+    let limits = ServerLimits::default();
+    serve_tls_with(
+        listener,
+        router,
+        private_key_pem,
+        certificate_chain_pem,
+        &limits,
+    )
+    .await
+}
+
+/// [`serve_tls`] with other limits.
+pub async fn serve_tls_with(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    private_key_pem: &[u8],
+    certificate_chain_pem: &[u8],
+    limits: &ServerLimits,
 ) -> io::Result<()> {
     let key = PrivateKeyDer::from_pem_slice(private_key_pem)
         .map_err(|e| invalid(format!("private key: {e}")))?;
@@ -42,9 +67,11 @@ pub async fn serve_tls(
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     let tls = RustlsAcceptor::new(RustlsConfig::from_config(Arc::new(config)))
-        .acceptor(super::connection::Acceptor);
+        .handshake_timeout(limits.header_timeout.min(MAX_HANDSHAKE_TIME))
+        .acceptor(super::connection::Acceptor::new(limits));
     let server = axum_server::from_tcp(listener.into_std()?)?.acceptor(tls);
-    let (server, _stop) = super::with_limits(server);
+    let (server, _stop) = super::with_limits(server, limits);
+    let router = super::routes::with_limits(router, limits);
     server.serve(router.into_make_service()).await
 }
 

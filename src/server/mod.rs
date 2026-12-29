@@ -8,6 +8,7 @@
 
 mod auth;
 mod connection;
+mod limits;
 mod multirequest;
 mod resolver;
 mod routes;
@@ -18,7 +19,6 @@ mod tls;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use axum::Router;
 use resolver::{Resolved, resolve};
@@ -32,11 +32,12 @@ use crate::value::WoopsaValue;
 pub use axum;
 
 pub use auth::AuthConfig;
+pub use limits::ServerLimits;
 pub use routes::{WoopsaServerState, allow_origins};
 pub use subscription::{SubscriptionConfig, SubscriptionService};
 
 #[cfg(feature = "tls")]
-pub use tls::{generate_self_signed_cert, serve_tls};
+pub use tls::{generate_self_signed_cert, serve_tls, serve_tls_with};
 
 /// Default route prefix (C# `DefaultServerPrefix` is "/woopsa/").
 pub const DEFAULT_SERVER_PREFIX: &str = "/woopsa";
@@ -170,7 +171,8 @@ pub async fn serve(user_root: WoopsaObject, addr: std::net::SocketAddr) -> std::
 ///
 /// Unlike `axum::serve` it closes connections on which no complete request
 /// header arrives within 30 seconds, or whose client reads nothing for 60
-/// seconds, so stalled clients cannot pile up. Speaks HTTP/1.1.
+/// seconds, so stalled clients cannot pile up; [`ServerLimits`] lists all limits
+/// and [`serve_http_with`] changes them. Speaks HTTP/1.1.
 ///
 /// To stop the server, drop the future or abort its task. That also closes the
 /// connections that are open, so no client can operate the machine any more;
@@ -185,8 +187,19 @@ pub async fn serve(user_root: WoopsaObject, addr: std::net::SocketAddr) -> std::
 /// # }
 /// ```
 pub async fn serve_http(listener: tokio::net::TcpListener, router: Router) -> std::io::Result<()> {
-    let server = axum_server::from_tcp(listener.into_std()?)?.acceptor(connection::Acceptor);
-    let (server, _stop) = with_limits(server);
+    serve_http_with(listener, router, &ServerLimits::default()).await
+}
+
+/// [`serve_http`] with other limits.
+pub async fn serve_http_with(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    limits: &ServerLimits,
+) -> std::io::Result<()> {
+    let acceptor = connection::Acceptor::new(limits);
+    let server = axum_server::from_tcp(listener.into_std()?)?.acceptor(acceptor);
+    let (server, _stop) = with_limits(server, limits);
+    let router = routes::with_limits(router, limits);
     server.serve(router.into_make_service()).await
 }
 
@@ -200,22 +213,20 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// How long a client may take to send the header of its next request.
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
-
 fn with_limits<Address: axum_server::Address, Acceptor>(
     mut server: axum_server::Server<Address, Acceptor>,
+    limits: &ServerLimits,
 ) -> (axum_server::Server<Address, Acceptor>, StopOnDrop) {
     let control = axum_server::Control::new();
     server
         .http_builder()
         .http1()
-        .header_read_timeout(HEADER_READ_TIMEOUT);
+        .header_read_timeout(limits.header_timeout);
     // With HTTP/2 a single connection could hold a hundred unread answers
     // without ever stalling, which `Connection` could not notice.
     let server = server
         .http1_only()
-        .first_request_timeout(HEADER_READ_TIMEOUT)
+        .first_request_timeout(limits.header_timeout)
         .handle(axum_server::Handle::with_control(control.clone()));
     (server, StopOnDrop(control))
 }

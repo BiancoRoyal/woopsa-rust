@@ -11,7 +11,10 @@ use tokio::net::TcpListener;
 use woopsa::client::{SubscriptionChannel, WoopsaClient};
 use woopsa::machinery::*;
 use woopsa::node::{MethodMeta, PropertyMeta, WoopsaNode};
-use woopsa::server::{AuthConfig, SubscriptionConfig, allow_origins, build_router, serve_http};
+use woopsa::server::{
+    AuthConfig, ServerLimits, SubscriptionConfig, allow_origins, build_router, serve_http,
+    serve_http_with, serve_tls_with,
+};
 use woopsa::{WoopsaError, WoopsaObject, WoopsaValue, WoopsaValueType as Type};
 
 const MS: Duration = Duration::from_millis(1);
@@ -1073,4 +1076,112 @@ async fn a_proxy_of_the_environment_can_be_ignored() {
         .unwrap();
     assert!(output.status.success());
     assert_eq!(hits.map(|hits| hits.load(SeqCst)), [1, 0]);
+}
+
+/// Each limit can be set, and holds over HTTP and HTTPS.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limits_of_a_server_can_be_set() {
+    let mut limits = ServerLimits::default();
+    limits.max_connections_per_address = 4;
+    limits.header_timeout = 700 * MS;
+    limits.body_timeout = 300 * MS;
+    limits.max_request_size = 1_000;
+    let (key, certificate) = woopsa::server::generate_self_signed_cert(&["127.0.0.1"]).unwrap();
+    for tls in [false, true] {
+        let mut root = WoopsaObject::root();
+        root.add_property("Text", Type::Text, Box::new(|| "".into()), Box::new(Ok));
+        let (_s, router) = build_router(root, SubscriptionConfig::default(), true, true);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (limits, key, chain) = (limits.clone(), key.clone(), certificate.clone());
+        let _server = tokio::spawn(async move {
+            if tls {
+                serve_tls_with(listener, router, key.as_bytes(), chain.as_bytes(), &limits).await
+            } else {
+                serve_http_with(listener, router, &limits).await
+            }
+        });
+        let scheme = if tls { "https" } else { "http" };
+        let client = WoopsaClient::new(format!("{scheme}://{address}/woopsa")).unwrap();
+        let client = client
+            .with_root_certificate(certificate.as_bytes())
+            .unwrap();
+        client.write("Text", &"x".repeat(900).into()).await.unwrap();
+        let error = client
+            .write("Text", &"x".repeat(1_100).into())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+
+        // One connection belongs to the client, three are free.
+        client.read("Text").await.unwrap();
+        let mut silent = Vec::new();
+        for _ in 0..3 {
+            silent.push(tokio::net::TcpStream::connect(address).await.unwrap());
+        }
+        tokio::time::sleep(50 * MS).await;
+        let mut refused = tokio::net::TcpStream::connect(address).await.unwrap();
+        let end = tokio::time::timeout(300 * MS, refused.read(&mut [0; 10])).await;
+        assert!(matches!(end.expect("closed at once"), Ok(0) | Err(_)));
+        client.read("Text").await.unwrap();
+        // The silent ones are closed after a while and make room.
+        for stream in &mut silent {
+            let end = tokio::time::timeout(2_000 * MS, stream.read(&mut [0; 10])).await;
+            assert!(matches!(end.expect("closed in time"), Ok(0) | Err(_)));
+        }
+        let other = client.clone().without_proxy().unwrap();
+        other.read("Text").await.unwrap();
+        if !tls {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let head = b"POST /woopsa/write/Text HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nv";
+            stream.write_all(head).await.unwrap();
+            let mut answer = [0; 200];
+            let received = tokio::time::timeout(2_000 * MS, stream.read(&mut answer)).await;
+            let received = received.expect("an answer in time").unwrap();
+            let answer = String::from_utf8_lossy(&answer[..received]).to_string();
+            assert!(
+                answer.starts_with("HTTP/1.1 400") && answer.contains("in time"),
+                "{answer}"
+            );
+        }
+    }
+}
+
+/// The interval that a client asks for can be slowed down.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shortest_interval_can_be_set() {
+    for (least, expected) in [(5 * MS, 50..=210), (100 * MS, 5..=12)] {
+        let count = Arc::new(AtomicI64::new(0));
+        let c = count.clone();
+        let mut root = WoopsaObject::root();
+        root.add_property_readonly(
+            "Count",
+            Type::Integer,
+            Box::new(move || c.fetch_add(1, SeqCst).into()),
+        );
+        let mut config = SubscriptionConfig::default();
+        config.min_interval = least;
+        let (_s, router) = build_router(root, config, true, true);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/woopsa", listener.local_addr().unwrap());
+        let _server = tokio::spawn(serve_http(listener, router));
+        let client = WoopsaClient::new(base).unwrap();
+        let mut channel = SubscriptionChannel::create(&client, 1_000).await.unwrap();
+        channel.register("/Count", MS, MS).await.unwrap();
+        tokio::time::sleep(1_000 * MS).await;
+        let readings = count.load(SeqCst);
+        assert!(expected.contains(&readings), "{least:?}: {readings}");
+    }
+}
+
+#[test]
+fn the_size_of_all_job_orders_can_be_set() {
+    let jobs = JobManagement::default().with_max_size(1_000);
+    let store = |id: &str| {
+        jobs.submit(OrderCommand::Store, JobOrder::new(id), vec![])
+            .unwrap()
+    };
+    assert!(store(&"a".repeat(500)).is_success());
+    assert_eq!(store(&"b".repeat(500)), ReturnStatus::UNABLE_TO_ACCEPT);
+    assert!(store("c").is_success());
 }

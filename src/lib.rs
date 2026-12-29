@@ -113,3 +113,8 @@ pub use link::WoopsaLink;
 pub use node::{ArgumentInfo, MethodMeta, PropertyMeta, WoopsaNode};
 pub use object::{MethodHandler, WoopsaObject};
 pub use value::{WoopsaValue, WoopsaValueType};
+
+/// Compiles the example of the document.
+#[cfg(all(doctest, feature = "server"))]
+#[doc = include_str!("../docs/LIMITS.md")]
+struct Limits;
