@@ -1041,8 +1041,16 @@ async fn a_cancelled_restore_goes_on_with_the_next_subscription() {
     let mut channel = SubscriptionChannel::create(&client, 5).await.unwrap();
     channel.register("Hanging", MS, MS).await.unwrap();
     channel.register("Alarm", MS, MS).await.unwrap();
-    let wait = tokio::time::timeout(300 * MS, channel.wait_notifications());
-    assert!(wait.await.is_err());
+    // cancelled as soon as `Hanging` has reached the server again
+    let reached = async {
+        while calls.registered.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(MS).await;
+        }
+    };
+    tokio::select! {
+        result = channel.wait_notifications() => panic!("{result:?}"),
+        () = reached => {}
+    }
     let error = channel.wait_notifications().await;
     assert!(
         matches!(error, Err(WoopsaError::NotificationsLost(_))),
