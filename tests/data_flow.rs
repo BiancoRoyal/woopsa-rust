@@ -71,10 +71,8 @@ async fn spawn() -> (std::net::SocketAddr, Store) {
     let mut root = WoopsaObject::root();
     root.add_item(Arc::new(device));
 
-    let config = SubscriptionConfig {
-        wait_notification_timeout: Duration::from_millis(500),
-        ..SubscriptionConfig::default()
-    };
+    let mut config = SubscriptionConfig::default();
+    config.wait_notification_timeout = Duration::from_millis(500);
     let (_, router) = build_router(root, config, true, true);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

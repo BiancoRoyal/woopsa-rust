@@ -1,6 +1,6 @@
 [package]
 name = "woopsa"
-version = "0.3.0"
+version = "1.2.1"
 authors = ["Klaus Landsdorf (biancode)"]
 edition = "2024"
 rust-version = "1.85"
@@ -11,7 +11,10 @@ categories = ["network-programming", "web-programming::http-server"]
 repository = "https://github.com/BiancoRoyal/woopsa-rust"
 documentation = "https://docs.rs/woopsa"
 readme = "README.md"
-include = ["/src", "/examples", "/tests", "/docs", "/README.md", "/LICENSE"]
+include = ["/src", "/examples", "/tests", "/docs", "/README.md", "/CHANGELOG.md", "/LICENSE"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []
@@ -123,3 +126,8 @@ required-features = ["server", "client"]
 name = "machinery"
 path = "tests/machinery.rs"
 required-features = ["server", "client", "machinery"]
+
+[[test]]
+name = "malformed_input"
+path = "tests/malformed_input.rs"
+required-features = ["server", "machinery"]

@@ -58,3 +58,14 @@ WOOPSA_URL=http://127.0.0.1:8899/woopsa cargo run --example interop_check --feat
 
 `woopsa-ctt` reports documented deviations of the reference servers as SKIP with
 the reason. Any FAIL means that the server under test does not conform.
+
+## Damaged requests
+
+```sh
+WOOPSA_SEED=77 WOOPSA_ROUNDS=20000 cargo test --all-features --test malformed_input
+```
+
+sends requests that are damaged at random: bytes of the whole request, form
+fields, and parts of job orders and filters. The server has to answer each one
+correctly or close the connection, and go on working. The same seed sends the
+same requests.

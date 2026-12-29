@@ -160,7 +160,7 @@ impl WoopsaObject {
 
     /// Property metadata by name.
     #[must_use]
-    pub fn property_meta_by_name(&self, name: &str) -> Option<PropertyMeta> {
+    fn property_meta_by_name(&self, name: &str) -> Option<PropertyMeta> {
         self.properties
             .iter()
             .find(|p| p.meta.name == name)
@@ -169,7 +169,7 @@ impl WoopsaObject {
 
     /// Method metadata by name.
     #[must_use]
-    pub fn method_meta_by_name(&self, name: &str) -> Option<MethodMeta> {
+    fn method_meta_by_name(&self, name: &str) -> Option<MethodMeta> {
         self.methods
             .iter()
             .find(|m| m.meta.name == name)

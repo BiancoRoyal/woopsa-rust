@@ -6,13 +6,13 @@
 //! [`AuthConfig`] adds HTTP Basic authentication, `serve_tls` (feature `tls`)
 //! HTTPS.
 
-pub mod auth;
+mod auth;
 mod connection;
-pub mod multirequest;
-pub mod resolver;
-pub mod routes;
+mod multirequest;
+mod resolver;
+mod routes;
 mod sampling;
-pub mod subscription;
+mod subscription;
 #[cfg(feature = "tls")]
 mod tls;
 
@@ -21,18 +21,19 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
+use resolver::{Resolved, resolve};
 
 use crate::error::WoopsaError;
 use crate::node::{MethodMeta, PropertyMeta, WoopsaNode};
 use crate::object::WoopsaObject;
 use crate::value::WoopsaValue;
 
+/// The version of axum whose [`Router`] this module uses.
+pub use axum;
+
 pub use auth::AuthConfig;
-pub use resolver::{Resolved, resolve};
 pub use routes::{WoopsaServerState, allow_origins};
-pub use subscription::{
-    SubscriptionConfig, SubscriptionService, build as build_subscription_service,
-};
+pub use subscription::{SubscriptionConfig, SubscriptionService};
 
 #[cfg(feature = "tls")]
 pub use tls::{generate_self_signed_cert, serve_tls};
@@ -43,8 +44,7 @@ pub const DEFAULT_SERVER_PREFIX: &str = "/woopsa";
 pub const DEFAULT_PORT: u16 = 8080;
 
 /// Wrap the property resolver for the subscription service.
-#[must_use]
-pub fn make_resolver(root: &Arc<dyn WoopsaNode>) -> subscription::PropertyResolver {
+fn make_resolver(root: &Arc<dyn WoopsaNode>) -> subscription::PropertyResolver {
     let root = Arc::clone(root);
     Arc::new(move |path: &str| match resolve(&root, path) {
         Ok(Resolved::Property { node, property }) => Some((node, property.to_string())),
@@ -158,15 +158,12 @@ pub fn build_router(
     (state, router)
 }
 
-/// Convenience: build the router and serve it on `addr` (async).
-pub async fn serve(
-    user_root: WoopsaObject,
-    addr: std::net::SocketAddr,
-) -> Result<(), Box<dyn std::error::Error>> {
+/// Convenience: build the router with both extensions and serve it on `addr`
+/// over plain HTTP, see [`serve_http`].
+pub async fn serve(user_root: WoopsaObject, addr: std::net::SocketAddr) -> std::io::Result<()> {
     let (_state, router) = build_router(user_root, SubscriptionConfig::default(), true, true);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    serve_http(listener, router).await?;
-    Ok(())
+    serve_http(listener, router).await
 }
 
 /// Serve `router` over plain HTTP on `listener`.

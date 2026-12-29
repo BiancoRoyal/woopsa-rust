@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Wire name of every error type, exactly as serialized by the C# reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WoopsaErrorType {
     /// Generic error inside the Woopsa server. → HTTP 500
     Exception,
@@ -172,15 +173,12 @@ impl WoopsaError {
     }
 
     /// Canonical HTTP status for this error.
-    #[cfg(feature = "server")]
     #[must_use]
-    pub fn http_status(&self) -> axum::http::StatusCode {
-        if matches!(self, WoopsaError::Unauthorized(_)) {
-            return axum::http::StatusCode::UNAUTHORIZED;
+    pub fn http_status(&self) -> u16 {
+        match self {
+            WoopsaError::Unauthorized(_) => 401,
+            _ => self.error_type().http_status(),
         }
-        let code = self.error_type().http_status();
-        axum::http::StatusCode::from_u16(code)
-            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
     }
 
     /// JSON error body per spec: `{"Error":true,"Message":"…","Type":"…"}`.

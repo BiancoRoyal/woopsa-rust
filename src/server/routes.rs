@@ -117,8 +117,9 @@ pub(super) fn error_response(error: WoopsaError) -> Response {
             _ => '?',
         })
         .collect();
+    let status = StatusCode::from_u16(error.http_status());
     let mut response = (
-        error.http_status(),
+        status.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         [(header::CACHE_CONTROL, NO_CACHE)],
         axum::Json(error.to_json()),
     )

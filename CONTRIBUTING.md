@@ -20,6 +20,7 @@ Feature flags you will encounter:
 | `server` | axum server, MultiRequest, SubscriptionService |
 | `client` | reqwest async client |
 | `tls`    | HTTPS serving (rustls), self-signed cert helper |
+| `machinery` | machines as in OPC UA for Machinery |
 | *(none)* | protocol core: types, values, paths, links, JSON envelopes |
 
 ## Workflow
@@ -35,7 +36,7 @@ Feature flags you will encounter:
 cargo fmt --check
 cargo clippy --all-features --all-targets -- -D warnings
 cargo test                    # default features
-cargo test --all-features     # server + client + tls, incl. integration tests
+cargo test --all-features     # everything, incl. integration tests
 ```
 
 CI additionally runs the matrix on ubuntu/macos/windows and an MSRV check
@@ -47,6 +48,12 @@ Use the current stable release of packages that are maintained and widely used
 in the community, with as few features as needed. They must build with the
 `rust-version` in `Cargo.toml`. CI rejects packages with known vulnerabilities
 and unmaintained ones (`cargo audit`).
+
+## Public API
+
+From 1.2.1 on, code that compiles with one 1.x release has to compile with the
+next. Structs and enums that may grow are `#[non_exhaustive]`; those that the
+specification fixes are not. Modules are public only if users need them.
 
 ## Wire-compatibility checklist
 

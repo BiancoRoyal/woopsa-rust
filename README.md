@@ -105,7 +105,7 @@ Try it: `WOOPSA_USER=operator WOOPSA_PASS=secret WOOPSA_CA_FILE=ca.pem cargo run
 
 ```toml
 [dependencies]
-woopsa = { version = "0.3", features = ["server"] }
+woopsa = { version = "1.2", features = ["server"] }
 ```
 
 ```rust,no_run
@@ -219,7 +219,8 @@ let jobs = Arc::new(JobManagement::default()); // the machine takes its orders f
 let press = Machine::new("Press", &Identification::default())?.with_jobs(jobs.clone());
 let mut root = WoopsaObject::root();
 root.add_item(Arc::new(machines([press])));
-woopsa::server::serve(root, "127.0.0.1:8080".parse()?).await
+woopsa::server::serve(root, "127.0.0.1:8080".parse()?).await?;
+# Ok(())
 # }
 ```
 
@@ -262,13 +263,13 @@ The version line targets **spec conformance**: a `woopsa` release `1.2.x`
 implements WOOPSA specification v1.2.x completely (every normative clause,
 including both native extensions, authenticated and unauthenticated operation).
 
-- **0.3** (released) — conformance test suite, compliance test tool, checks
-  against the C# and JavaScript reference servers
-- **1.2.1** (next) — authentication, TLS, reconnecting client, a test for every
+- **1.2.1** — authentication, TLS, reconnecting client, a test for every
   normative clause, and the feature `machinery` with the information models of
-  OPC UA for Machinery
+  OPC UA for Machinery. [CHANGELOG.md](CHANGELOG.md) lists what changes for
+  users of 0.3.
+- **1.3 and later** — a derive macro, a blocking client, tracing, benchmarks
 
-See [docs/ROADMAP-v1.2.x.md](docs/ROADMAP-v1.2.x.md) for the steps.
+See [docs/ROADMAP-v1.2.x.md](docs/ROADMAP-v1.2.x.md).
 
 ## Contributing
 

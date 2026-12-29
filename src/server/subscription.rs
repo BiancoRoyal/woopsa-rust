@@ -36,7 +36,13 @@ use crate::server::sampling::{Sampled, Sampler};
 use crate::value::{WoopsaValue, WoopsaValueType};
 
 /// Tunables for the subscription service; defaults follow the C# reference.
+///
+/// ```
+/// let mut config = woopsa::server::SubscriptionConfig::default();
+/// config.max_channels = 100;
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SubscriptionConfig {
     /// How long `WaitNotification` blocks at most. C# default: 5 s.
     pub wait_notification_timeout: Duration,

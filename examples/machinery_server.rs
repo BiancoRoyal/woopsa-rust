@@ -183,5 +183,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     println!("Machines at http://{address}/woopsa/meta/Machines");
-    woopsa::server::serve(root, address.parse()?).await
+    woopsa::server::serve(root, address.parse()?).await?;
+    Ok(())
 }

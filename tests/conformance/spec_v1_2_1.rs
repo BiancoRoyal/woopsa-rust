@@ -144,10 +144,8 @@ async fn serve_with(config: SubscriptionConfig, subscriptions: bool, multi: bool
 }
 
 async fn serve() -> String {
-    let config = SubscriptionConfig {
-        wait_notification_timeout: WAIT_TIMEOUT,
-        ..SubscriptionConfig::default()
-    };
+    let mut config = SubscriptionConfig::default();
+    config.wait_notification_timeout = WAIT_TIMEOUT;
     serve_with(config, true, true).await
 }
 
@@ -937,10 +935,8 @@ mod subscription_service {
     /// the same server" — so it may also be given, once the server knows it.
     #[tokio::test]
     async fn links_to_the_own_server_are_accepted() {
-        let config = SubscriptionConfig {
-            server_urls: vec!["http://plant.example/woopsa".into()],
-            ..SubscriptionConfig::default()
-        };
+        let mut config = SubscriptionConfig::default();
+        config.server_urls = vec!["http://plant.example/woopsa".into()];
         let base = serve_with(config, true, true).await;
         let ch = channel(&base, "10").await;
         for link in [
@@ -1233,12 +1229,10 @@ mod subscription_service {
     async fn unused_channels_are_deleted() {
         let defaults = SubscriptionConfig::default();
         assert_eq!(defaults.channel_lifetime, Duration::from_secs(20 * 60));
-        let config = SubscriptionConfig {
-            wait_notification_timeout: Duration::from_millis(10),
-            channel_lifetime: Duration::from_millis(100),
-            channel_lifetime_check_interval: Duration::from_millis(20),
-            ..defaults
-        };
+        let mut config = defaults;
+        config.wait_notification_timeout = Duration::from_millis(10);
+        config.channel_lifetime = Duration::from_millis(100);
+        config.channel_lifetime_check_interval = Duration::from_millis(20);
         let base = serve_with(config, true, true).await;
         let ch = channel(&base, "10").await;
         assert_eq!(wait(&base, &ch, 0).await.0, 200);

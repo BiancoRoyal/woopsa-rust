@@ -60,9 +60,10 @@ fn weather_root() -> WoopsaObject {
 async fn spawn_server() -> String {
     let (_state, router) = build_router(
         weather_root(),
-        SubscriptionConfig {
-            wait_notification_timeout: std::time::Duration::from_millis(300),
-            ..SubscriptionConfig::default()
+        {
+            let mut config = SubscriptionConfig::default();
+            config.wait_notification_timeout = std::time::Duration::from_millis(300);
+            config
         },
         true,
         true,
