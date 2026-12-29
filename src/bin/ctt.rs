@@ -15,7 +15,7 @@
 //! Exit codes: 0 = green, 1 = failed checks, 2 = unreachable.
 //!
 //! Usage:
-//!   cargo run --bin woopsa-ctt --features client -- <server-url>
+//!   cargo run --bin woopsa-ctt --features client -- SERVER-URL
 //!
 //! Environment: `WOOPSA_USER` and `WOOPSA_PASS` for HTTP Basic authentication,
 //! `WOOPSA_CA_FILE` (PEM) for the CA or self-signed certificate of the server.

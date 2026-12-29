@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::WoopsaError;
-use crate::node::{ArgumentInfo, Getter, MethodMeta, PropertyMeta, Setter, WoopsaNode};
+use crate::node::{
+    ArgumentInfo, FallibleGetter, Getter, MethodMeta, PropertyMeta, Setter, WoopsaNode,
+};
 use crate::value::{WoopsaValue, WoopsaValueType};
 
 /// Method handler closure: receives named arguments, returns a value.
@@ -26,7 +28,7 @@ pub struct WoopsaObject {
 
 struct Property {
     meta: PropertyMeta,
-    getter: Getter,
+    getter: FallibleGetter,
     setter: Option<Setter>,
 }
 
@@ -76,7 +78,7 @@ impl WoopsaObject {
                 value_type,
                 read_only: false,
             },
-            getter,
+            getter: Box::new(move || Ok(getter())),
             setter: Some(setter),
         });
     }
@@ -87,6 +89,17 @@ impl WoopsaObject {
         name: impl Into<String>,
         value_type: WoopsaValueType,
         getter: Getter,
+    ) {
+        self.add_property_fallible(name, value_type, Box::new(move || Ok(getter())));
+    }
+
+    /// Add a read-only property whose value may be unavailable: clients get
+    /// the error instead of an outdated value.
+    pub fn add_property_fallible(
+        &mut self,
+        name: impl Into<String>,
+        value_type: WoopsaValueType,
+        getter: FallibleGetter,
     ) {
         let name = name.into();
         self.properties.retain(|p| p.meta.name != name);
@@ -174,7 +187,7 @@ impl WoopsaNode for WoopsaObject {
 
     fn read_property(&self, name: &str) -> Result<WoopsaValue, WoopsaError> {
         match self.properties.iter().find(|p| p.meta.name == name) {
-            Some(p) => Ok((p.getter)()),
+            Some(p) => (p.getter)(),
             None => Err(WoopsaError::not_found(name)),
         }
     }
@@ -264,6 +277,19 @@ mod tests {
         assert!(matches!(err, WoopsaError::InvalidOperation(_)));
         let err = WoopsaNode::write_property(&root, "Nope", 1.into()).unwrap_err();
         assert!(matches!(err, WoopsaError::NotFound(_)));
+    }
+
+    #[test]
+    fn a_getter_can_report_that_there_is_no_value() {
+        let mut sensor = WoopsaObject::new("Sensor");
+        sensor.add_property_fallible(
+            "Temperature",
+            WoopsaValueType::Real,
+            Box::new(|| Err(WoopsaError::other("the sensor does not answer"))),
+        );
+        let error = sensor.read_property("Temperature").unwrap_err();
+        assert!(error.to_string().contains("does not answer"));
+        assert!(sensor.property_meta("Temperature").unwrap().read_only);
     }
 
     #[test]

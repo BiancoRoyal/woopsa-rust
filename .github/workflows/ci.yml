@@ -29,7 +29,7 @@ jobs:
       - name: Clippy (each feature alone)
         shell: bash
         run: |
-          for feature in "" server client tls; do
+          for feature in "" server client tls machinery server,machinery client,machinery; do
             cargo clippy --no-default-features --features "$feature" --all-targets -- -D warnings
           done
       - name: Test (default features)

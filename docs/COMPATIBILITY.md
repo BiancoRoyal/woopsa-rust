@@ -108,6 +108,47 @@ Character encoding of credentials: the C# server decodes them as ISO-8859-1.
 This client sends UTF-8 (RFC 7617), so a C# server rejects names and passwords
 with characters outside ASCII. The Rust server accepts both encodings.
 
+## Machines
+
+The feature `machinery` is not part of the WOOPSA specification. It publishes
+the information models of the OPC UA companion specifications below
+`Machines/<machine>/MachineryBuildingBlocks`:
+
+| Building block | Specification | Covered |
+|---|---|---|
+| `Identification` | Machinery 1.04 (OPC 40001-1) | nameplate and location |
+| `MachineryItemState`, `MachineryOperationMode` | Machinery 1.04 (OPC 40001-1) | current state |
+| `JobManagement` | Machinery Jobs 1.0.1, ISA-95 Job Control 2.0.0 (OPC 10031-4) | all methods, states, substates and return codes; events |
+| `Monitoring/Process` | Machinery ProcessValues 1.00 | value, setpoint, unit, range, limits, deviations, status |
+| `Monitoring/Consumption` | Machinery Energy 1.00, OPC 34100 | metering points per resource |
+| `ResultManagement` | Machinery Result 1.01 | metadata, content, all methods except those for files; events |
+
+| OPC UA | WOOPSA |
+|---|---|
+| object | object with the same name |
+| variable of a simple type | property |
+| variable with properties of its own | object with `Value`, `EngineeringUnits`, `EURange`, … |
+| structure, array | `JsonData` in the verbose JSON encoding of OPC 10000-6, 5.4; the compact one is accepted, too |
+| method with one output | method that returns it |
+| method with several outputs | method that returns an object with the names of the outputs |
+| events | object with `LastEventNumber`, which can be subscribed to, and `GetEvents(After)`, which returns events by number and tells whether some were lost |
+
+A test compares names, order and types of all fields with the published
+NodeSets (`src/machinery/nodeset_fields.txt`, made by
+`interop/nodeset_fields.py`).
+
+Different from OPC UA or left out:
+
+- The `CurrentState` of the job order receiver is left out. The state of each
+  job is in `JobOrderList`.
+- Filters for results know comparisons, `Between`, `InList`, `IsNull`, `And`,
+  `Or` and `Not`. A request with other operators has a negative `Error`.
+- Results whose id is empty or contains `/` cannot be part of a path. The
+  methods return them, the folder `Results` does not show them.
+- Limits against overload: 100 levels of nesting, 16 MiB for all job orders of
+  a machine, 1000 operands in a filter.
+- File transfer, components, counters, maintenance and OPC UA alarms.
+
 ## Clauses of the specification
 
 Every normative clause of [version 1.2.1](SPEC-SNAPSHOT.md) and the test in

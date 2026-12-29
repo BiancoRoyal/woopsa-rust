@@ -51,6 +51,7 @@ root.add_item(Arc::new(device));
 | `server` | off     | axum-based WOOPSA server, subscriptions, multi-request |
 | `client` | off     | reqwest-based async client          |
 | `tls`    | off     | HTTPS serving (rustls), self-signed certificate helper — implies `server` |
+| `machinery` | off  | machines as in OPC UA for Machinery: jobs, process values, energy, results — combine with `server` or `client` |
 | —        | ✓       | protocol core: types, values, paths, links, JSON envelopes |
 
 ## Security: HTTP Basic Auth & TLS
@@ -200,6 +201,39 @@ slow getter must not stop the others:
   proxy has to do that.
 - The client never follows redirects, because they could lead a write command
   or the credentials to another server.
+
+## Machines as in OPC UA for Machinery
+
+The feature `machinery` describes a machine with the names, fields, methods,
+states and return codes of the OPC UA companion specifications: ISA-95 job
+orders and their responses, process values, energy and results.
+
+```rust,no_run
+# #[cfg(all(feature = "server", feature = "machinery"))]
+# async fn go() -> Result<(), Box<dyn std::error::Error>> {
+use std::sync::Arc;
+use woopsa::WoopsaObject;
+use woopsa::machinery::{Identification, JobManagement, Machine, machines};
+
+let jobs = Arc::new(JobManagement::default()); // the machine takes its orders from here
+let press = Machine::new("Press", &Identification::default())?.with_jobs(jobs.clone());
+let mut root = WoopsaObject::root();
+root.add_item(Arc::new(machines([press])));
+woopsa::server::serve(root, "127.0.0.1:8080".parse()?).await
+# }
+```
+
+`MachineClient` is the other side. Two examples show a complete job, from the
+order to the acknowledged result:
+
+```text
+cargo run --example machinery_server --features server,machinery
+cargo run --example machinery_client --features client,machinery
+```
+
+This is the same information over WOOPSA, not an OPC UA server: OPC UA clients
+cannot connect to it. What is covered and what is not is listed in
+[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#machines).
 
 ## Protocol coverage
 

@@ -10,6 +10,8 @@
 //! ## Feature flags
 //! - `server` — axum-based WOOPSA server
 //! - `client` — reqwest-based async WOOPSA client
+//! - `machinery` — machines as in the OPC UA companion specifications: jobs,
+//!   process values, energy, results
 //! - default: protocol core only (types, values, paths, links, JSON)
 //!
 //! ## Exposing your own struct — without inheritance
@@ -92,6 +94,9 @@ pub mod value;
 
 #[cfg(any(feature = "server", feature = "client"))]
 pub mod meta;
+
+#[cfg(feature = "machinery")]
+pub mod machinery;
 
 #[cfg(feature = "server")]
 pub mod server;

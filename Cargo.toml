@@ -18,6 +18,7 @@ default = []
 server = ["dep:axum", "dep:axum-server", "dep:hyper", "dep:http-body-util", "dep:tokio", "dep:serde_json", "dep:form_urlencoded", "dep:base64"]
 client = ["dep:reqwest", "dep:tokio", "dep:serde_json", "dep:form_urlencoded", "dep:base64"]
 tls = ["server", "axum-server/tls-rustls", "dep:rustls", "dep:rcgen"]
+machinery = ["dep:serde_json"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -57,6 +58,16 @@ required-features = ["server"]
 name = "interop_check"
 path = "examples/interop_check.rs"
 required-features = ["server", "client"]
+
+[[example]]
+name = "machinery_server"
+path = "examples/machinery_server.rs"
+required-features = ["server", "machinery"]
+
+[[example]]
+name = "machinery_client"
+path = "examples/machinery_client.rs"
+required-features = ["client", "machinery"]
 
 [[bin]]
 name = "woopsa-ctt"
@@ -107,3 +118,8 @@ required-features = ["server", "client"]
 name = "reconnect"
 path = "tests/reconnect.rs"
 required-features = ["server", "client"]
+
+[[test]]
+name = "machinery"
+path = "tests/machinery.rs"
+required-features = ["server", "client", "machinery"]

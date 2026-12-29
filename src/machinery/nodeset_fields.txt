@@ -1,0 +1,164 @@
+# OPCFoundation/UA-Nodeset f6310177ef09c1a96dd019cec62b900c28cae530, made by interop/nodeset_fields.py
+RelativePathElement i=537
+  ReferenceTypeId String
+  IsInverse Boolean
+  IncludeSubtypes Boolean
+  TargetName String
+Range i=884
+  Low Double
+  High Double
+EUInformation i=887
+  NamespaceUri String
+  UnitId Int32
+  DisplayName LocalizedText
+  Description LocalizedText
+ISA95EquipmentDataType nsu=http://opcfoundation.org/UA/ISA95-JOBCONTROL_V2/;i=3005
+  ID String
+  Description LocalizedText[] optional
+  EquipmentUse String optional
+  Quantity String optional
+  EngineeringUnits EUInformation optional
+  Properties ISA95PropertyDataType[] optional
+ISA95JobOrderAndStateDataType nsu=http://opcfoundation.org/UA/ISA95-JOBCONTROL_V2/;i=3015
+  JobOrder ISA95JobOrderDataType
+  State ISA95StateDataType[]
+ISA95JobOrderDataType nsu=http://opcfoundation.org/UA/ISA95-JOBCONTROL_V2/;i=3008
+  JobOrderID String
+  Description LocalizedText[] optional
+  WorkMasterID ISA95WorkMasterDataType[] optional
+  StartTime DateTime optional
+  EndTime DateTime optional
+  Priority Int16 optional
+  JobOrderParameters ISA95ParameterDataType[] optional
+  PersonnelRequirements ISA95PersonnelDataType[] optional
+  EquipmentRequirements ISA95EquipmentDataType[] optional
+  PhysicalAssetRequirements ISA95PhysicalAssetDataType[] optional
+  MaterialRequirements ISA95MaterialDataType[] optional
+ISA95JobResponseDataType nsu=http://opcfoundation.org/UA/ISA95-JOBCONTROL_V2/;i=3013
+  JobResponseID String
+  Description LocalizedText optional
+  JobOrderID String
+  StartTime DateTime optional
+  EndTime DateTime optional
+  JobState ISA95StateDataType[]
+  JobResponseData ISA95ParameterDataType[] optional
+  PersonnelActuals ISA95PersonnelDataType[] optional
+  EquipmentActuals ISA95EquipmentDataType[] optional
+  PhysicalAssetActuals ISA95PhysicalAssetDataType[] optional
+  MaterialActuals ISA95MaterialDataType[] optional
+ISA95MaterialDataType nsu=http://opcfoundation.org/UA/ISA95-JOBCONTROL_V2/;i=3010
+  MaterialClassID String optional
+  MaterialDefinitionID String optional
+  MaterialLotID String optional
+  MaterialSublotID String optional
+  Description LocalizedText[] optional
+  MaterialUse String optional
+  Quantity String optional
+  EngineeringUnits EUInformation optional
+  Properties ISA95PropertyDataType[] optional
+ISA95ParameterDataType nsu=http://opcfoundation.org/UA/ISA95-JOBCONTROL_V2/;i=3003
+  ID String
+  Value BaseDataType
+  Description LocalizedText[] optional
+  EngineeringUnits EUInformation optional
+  Subparameters ISA95ParameterDataType[] optional
+ISA95PersonnelDataType nsu=http://opcfoundation.org/UA/ISA95-JOBCONTROL_V2/;i=3011
+  ID String
+  Description LocalizedText[] optional
+  PersonnelUse String optional
+  Quantity String optional
+  EngineeringUnits EUInformation optional
+  Properties ISA95PropertyDataType[] optional
+ISA95PhysicalAssetDataType nsu=http://opcfoundation.org/UA/ISA95-JOBCONTROL_V2/;i=3012
+  ID String
+  Description LocalizedText[] optional
+  PhysicalAssetUse String optional
+  Quantity String optional
+  EngineeringUnits EUInformation optional
+  Properties ISA95PropertyDataType[] optional
+ISA95PropertyDataType nsu=http://opcfoundation.org/UA/ISA95-JOBCONTROL_V2/;i=3002
+  ID String
+  Value BaseDataType
+  Description LocalizedText[] optional
+  EngineeringUnits EUInformation optional
+  Subproperties ISA95PropertyDataType[] optional
+ISA95StateDataType nsu=http://opcfoundation.org/UA/ISA95-JOBCONTROL_V2/;i=3006
+  BrowsePath RelativePath
+  StateText LocalizedText
+  StateNumber UInt32
+ISA95WorkMasterDataType nsu=http://opcfoundation.org/UA/ISA95-JOBCONTROL_V2/;i=3007
+  ID String
+  Description LocalizedText optional
+  Parameters ISA95ParameterDataType[] optional
+JobExecutionMode nsu=http://opcfoundation.org/UA/Machinery/Jobs/;i=3003
+  SimulationMode 0
+  TestMode 1
+  ProductionMode 2
+JobResult nsu=http://opcfoundation.org/UA/Machinery/Jobs/;i=3006
+  Unknown 0
+  Successful 1
+  Unsuccessful 2
+ProcessIrregularity nsu=http://opcfoundation.org/UA/Machinery/Jobs/;i=3004
+  CapabilityUnavailable 0
+  Detected 1
+  NotDetected 2
+  NotYetDetermined 3
+OutputInfoType nsu=http://opcfoundation.org/UA/Machinery/Jobs/;i=3009
+  OrderNumber 0
+  LotNumber 1
+  SerialNumber 2
+BOMComponentInformationDataType nsu=http://opcfoundation.org/UA/Machinery/Jobs/;i=3015
+  Identification OutputInformationDataType
+  Quantity Double
+  EngineeringUnits EUInformation
+BOMInformationDataType nsu=http://opcfoundation.org/UA/Machinery/Jobs/;i=3018
+  Identification OutputInformationDataType
+  ComponentInformation BOMComponentInformationDataType[]
+OutputInformationDataType nsu=http://opcfoundation.org/UA/Machinery/Jobs/;i=3012
+  ItemNumber String
+  OutputInfo Byte
+  OrderNumber String optional
+  LotNumber String optional
+  SerialNumber String optional
+OutputPerformanceInfoDataType nsu=http://opcfoundation.org/UA/Machinery/Jobs/;i=3021
+  Identification OutputInformationDataType
+  StartTime DateTime optional
+  EndTime DateTime optional
+  Parameters ISA95ParameterDataType[]
+ResultEvaluationEnum nsu=http://opcfoundation.org/UA/Machinery/Result/;i=3002
+  Undefined 0
+  OK 1
+  NotOK 2
+  NotDecidable 3
+BaseResultTransferOptionsDataType nsu=http://opcfoundation.org/UA/Machinery/Result/;i=3005
+  ResultId String
+ResultTransferOptionsDataType nsu=http://opcfoundation.org/UA/Machinery/Result/;i=3004
+ProcessingTimesDataType nsu=http://opcfoundation.org/UA/Machinery/Result/;i=3006
+  StartTime DateTime
+  EndTime DateTime
+  AcquisitionDuration Double optional
+  ProcessingDuration Double optional
+ResultDataType nsu=http://opcfoundation.org/UA/Machinery/Result/;i=3008
+  ResultMetaData ResultMetaDataType
+  ResultContent BaseDataType[]
+ResultMetaDataType nsu=http://opcfoundation.org/UA/Machinery/Result/;i=3007
+  ResultId String
+  HasTransferableDataOnFile Boolean optional
+  IsPartial Boolean optional
+  IsSimulated Boolean optional
+  ResultState Int32 optional
+  StepId String optional
+  PartId String optional
+  ExternalRecipeId String optional
+  InternalRecipeId String optional
+  ProductId String optional
+  ExternalConfigurationId String optional
+  InternalConfigurationId String optional
+  JobId String optional
+  CreationTime DateTime optional
+  ProcessingTimes ProcessingTimesDataType optional
+  ResultUri String[] optional
+  ResultEvaluation ResultEvaluationEnum optional
+  ResultEvaluationCode Int64 optional
+  ResultEvaluationDetails LocalizedText optional
+  FileFormat String[] optional
