@@ -18,6 +18,7 @@ use crate::value::{WoopsaValue, WoopsaValueType};
 
 /// Answer to a request for a result.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub struct ResultAnswer {
     /// To be released when the result is not needed any more.
     pub handle: u32,
@@ -29,6 +30,7 @@ pub struct ResultAnswer {
 
 /// Answer to a search for results.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct ResultIdsAnswer {
     /// To be released when the results are not needed any more.
     pub handle: u32,
@@ -40,6 +42,7 @@ pub struct ResultIdsAnswer {
 
 /// Answer to an acknowledgement.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct AcknowledgeAnswer {
     /// If `error` is not 0: one for each result.
     pub error_per_result_id: Vec<i32>,
@@ -49,6 +52,7 @@ pub struct AcknowledgeAnswer {
 
 /// Which results are wanted.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub struct ResultQuery {
     /// What the results have in common.
     pub filter: ContentFilter,
@@ -58,6 +62,17 @@ pub struct ResultQuery {
     pub max_results: u32,
     /// How many milliseconds they will be needed; negative if unknown.
     pub timeout: i32,
+}
+
+impl ResultQuery {
+    /// All results that the filter selects.
+    #[must_use]
+    pub fn new(filter: ContentFilter) -> Self {
+        ResultQuery {
+            filter,
+            ..ResultQuery::default()
+        }
+    }
 }
 
 /// Where the results of a machine are kept: [`ResultStore`], or something else

@@ -114,6 +114,22 @@ impl WoopsaObject {
         });
     }
 
+    /// Like [`add_property_fallible`](Self::add_property_fallible), but clients
+    /// can also write the property.
+    pub fn add_writable_property_fallible(
+        &mut self,
+        name: impl Into<String>,
+        value_type: WoopsaValueType,
+        getter: FallibleGetter,
+        setter: Setter,
+    ) {
+        self.add_property_fallible(name, value_type, getter);
+        if let Some(property) = self.properties.last_mut() {
+            property.meta.read_only = false;
+            property.setter = Some(setter);
+        }
+    }
+
     /// Add a constant property (read-only, always returns the same value).
     pub fn add_property_const(&mut self, name: impl Into<String>, value: WoopsaValue) {
         let value_type = value.value_type();

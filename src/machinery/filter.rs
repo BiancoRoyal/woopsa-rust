@@ -470,6 +470,7 @@ fn check_operator(operator: FilterOperator, operands: usize) -> Result<(), Decod
         | O::LessThan
         | O::GreaterThanOrEqual
         | O::LessThanOrEqual
+        | O::Like
         | O::And
         | O::Or => operands == 2,
         _ => {
@@ -502,6 +503,10 @@ fn apply(operator: FilterOperator, operands: &[Option<Cow<'_, Scalar>>]) -> Opti
         O::LessThan => compare(1).map(Ordering::is_lt),
         O::GreaterThanOrEqual => compare(1).map(Ordering::is_ge),
         O::LessThanOrEqual => compare(1).map(Ordering::is_le),
+        O::Like => match (operands[0].as_deref(), operands[1].as_deref()) {
+            (Some(Scalar::Text(text)), Some(Scalar::Text(pattern))) => like(text, pattern),
+            _ => None,
+        },
         O::Between => (compare(1).zip(compare(2))).map(|(low, high)| low.is_ge() && high.is_le()),
         O::InList => Some((1..operands.len()).any(|index| compare(index) == Some(Ordering::Equal))),
         O::IsNull => Some(operands[0].is_none()),
@@ -518,6 +523,97 @@ fn apply(operator: FilterOperator, operands: &[Option<Cow<'_, Scalar>>]) -> Opti
         },
         _ => None,
     }
+}
+
+/// What one character may be.
+enum Wildcard {
+    /// `%`: any number of any characters
+    Any,
+    /// `_`
+    One,
+    Is(char),
+    /// `[a-cx]`, or `[^a-cx]` for none of them
+    Among(bool, Vec<(char, char)>),
+}
+
+/// The time that a comparison takes grows with the length of the pattern.
+const MAX_PATTERN: usize = 1000;
+
+/// `None` if a list has no end or the pattern is too long.
+fn wildcards(pattern: &str) -> Option<Vec<Wildcard>> {
+    let mut parts = Vec::new();
+    let mut characters = pattern.chars().peekable();
+    while let Some(character) = characters.next() {
+        parts.push(match character {
+            '%' => Wildcard::Any,
+            '_' => Wildcard::One,
+            '\\' => Wildcard::Is(characters.next().unwrap_or('\\')),
+            '[' => {
+                let included = characters.next_if_eq(&'^').is_none();
+                let mut ranges = Vec::new();
+                loop {
+                    let first = match characters.next()? {
+                        ']' => break,
+                        '\\' => characters.next()?,
+                        other => other,
+                    };
+                    let mut last = first;
+                    if characters.next_if_eq(&'-').is_some() {
+                        match characters.next_if(|next| *next != ']') {
+                            Some(end) => last = end,
+                            // A hyphen at the end means itself.
+                            None => ranges.push(('-', '-')),
+                        }
+                    }
+                    ranges.push((first, last));
+                }
+                Wildcard::Among(included, ranges)
+            }
+            other => Wildcard::Is(other),
+        });
+        if parts.len() > MAX_PATTERN {
+            return None;
+        }
+    }
+    Some(parts)
+}
+
+/// Whether a whole text matches a pattern as in the operator `Like`.
+fn like(text: &str, pattern: &str) -> Option<bool> {
+    let pattern = wildcards(pattern)?;
+    // Whether the characters so far match the first parts of the pattern; so no
+    // pattern needs more than text times pattern steps.
+    let mut reached = vec![false; pattern.len() + 1];
+    reached[0] = true;
+    let skip_any = |reached: &mut Vec<bool>| {
+        for (index, part) in pattern.iter().enumerate() {
+            if reached[index] && matches!(part, Wildcard::Any) {
+                reached[index + 1] = true;
+            }
+        }
+    };
+    skip_any(&mut reached);
+    for character in text.chars() {
+        let mut next = vec![false; pattern.len() + 1];
+        for (index, part) in pattern.iter().enumerate().filter(|(i, _)| reached[*i]) {
+            let matches = match part {
+                Wildcard::Any => {
+                    next[index] = true;
+                    continue;
+                }
+                Wildcard::One => true,
+                Wildcard::Is(expected) => character == *expected,
+                Wildcard::Among(included, ranges) => {
+                    let mut ranges = ranges.iter();
+                    *included == ranges.any(|(first, last)| (*first..=*last).contains(&character))
+                }
+            };
+            next[index + 1] |= matches;
+        }
+        skip_any(&mut next);
+        reached = next;
+    }
+    Some(reached[pattern.len()])
 }
 
 #[cfg(test)]
@@ -549,6 +645,51 @@ mod tests {
         received.matches(&metadata()).unwrap()
     }
 
+    /// The examples of OPC 10000-4, 7.7.3, and the limits.
+    #[test]
+    fn patterns_match_whole_texts() {
+        let cases = [
+            ("main%", "main", true),
+            ("main%", "mainly", true),
+            ("main%", "the main", false),
+            ("%en%", "gentle", true),
+            ("%en%", "entire", true),
+            ("%en", "gentle", false),
+            ("_ould", "would", true),
+            ("_ould", "ould", false),
+            ("5[%]", "5%", true),
+            ("5[%]", "55", false),
+            ("abc[13-68]", "abc5", true),
+            ("abc[13-68]", "abc2", false),
+            ("ABC[^13-5]", "ABC2", true),
+            ("ABC[^13-5]", "ABC4", false),
+            ("ABC[^13-5]", "ABC", false),
+            ("100\\%", "100%", true),
+            ("100\\%", "1000", false),
+            ("a[x-]", "a-", true),
+            ("a[x-]", "ax", true),
+            ("Pr\u{fc}f_", "Pr\u{fc}f\u{1F600}", true),
+            ("%", "", true),
+            ("", "", true),
+            ("", "a", false),
+            ("a.c", "abc", false),
+            ("a[bc", "ab", false),
+        ];
+        for (pattern, text, expected) in cases {
+            assert_eq!(
+                like(text, pattern).unwrap_or(false),
+                expected,
+                "{pattern}: {text}"
+            );
+        }
+        // Would never end if every split was tried.
+        assert_eq!(
+            like(&"a".repeat(2000), &format!("{}b", "%a".repeat(400))),
+            Some(false)
+        );
+        assert_eq!(like("a", &"a".repeat(MAX_PATTERN + 1)), None);
+    }
+
     #[test]
     fn fields_are_compared_by_their_type() {
         use FilterOperator as O;
@@ -556,6 +697,9 @@ mod tests {
         for (field, operator, value, expected) in [
             ("JobId", O::Equals, "4711".into(), true),
             ("JobId", O::Equals, "4712".into(), false),
+            ("JobId", O::Like, "47_1%".into(), true),
+            ("JobId", O::Like, "47_".into(), false),
+            ("ResultState", O::Like, "%".into(), false),
             ("JobId", O::Equals, 4711.into(), false),
             ("PartId", O::Equals, "x".into(), false),
             ("IsPartial", O::Equals, false.into(), true),
@@ -627,7 +771,7 @@ mod tests {
             vec![element(O::Not, vec![Element(7)])],
             vec![element(O::Equals, vec![])],
             vec![element(
-                O::Like,
+                O::Cast,
                 vec![FilterOperand::null(), FilterOperand::null()],
             )],
         ] {

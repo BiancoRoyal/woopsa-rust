@@ -38,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let id = format!("job-{}", std::process::id());
     let mut order = JobOrder::new(&id);
     order.description = Some(vec![LocalizedText::new("en", "Five parts")]);
-    order.job_order_parameters = Some(vec![Parameter::new("RunsPlanned", 5)]);
+    order.job_order_parameters = Some(vec![Parameter::new("RunsPlanned", 5u32)]);
     let status = machine
         .submit(OrderCommand::StoreAndStart, &order, &[])
         .await?;
@@ -88,10 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("  energy: {:.3} Wh", energy().await? - energy_before);
 
-    let query = ResultQuery {
-        filter: ContentFilter::field("JobId", FilterOperator::Equals, &*id),
-        ..ResultQuery::default()
-    };
+    let query = ResultQuery::new(ContentFilter::field("JobId", FilterOperator::Equals, &*id));
     let found = machine.find_results(&query).await?;
     for result_id in &found.result_ids {
         let answer = machine.result(result_id, 10_000).await?;

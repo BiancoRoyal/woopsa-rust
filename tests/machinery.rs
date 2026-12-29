@@ -473,11 +473,8 @@ async fn a_client_follows_a_job_from_order_to_result() {
     // The result belongs to the job.
     let page = result_events.next().await.unwrap();
     let result = &page.events[0].event.result;
-    let query = ResultQuery {
-        filter: ContentFilter::field("JobId", FilterOperator::Equals, "1"),
-        ordered_by: vec![ordered_by("CreationTime")],
-        ..ResultQuery::default()
-    };
+    let mut query = ResultQuery::new(ContentFilter::field("JobId", FilterOperator::Equals, "1"));
+    query.ordered_by = vec![ordered_by("CreationTime")];
     let found = plant.machine.find_results(&query).await.unwrap();
     assert_eq!(
         (found.result_ids.as_slice(), found.error),

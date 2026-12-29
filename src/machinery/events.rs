@@ -75,6 +75,15 @@ impl EventLog {
         inner.last
     }
 
+    /// Tells clients that events may be missing here, for example because the
+    /// connection to the machine was interrupted. Older events are removed.
+    pub fn mark_lost(&self) {
+        let mut inner = self.lock();
+        inner.events.clear();
+        inner.bytes = 0;
+        inner.last += 1;
+    }
+
     /// Number of the latest event, or the number before the first one.
     #[must_use]
     pub fn last_number(&self) -> i64 {
@@ -270,6 +279,20 @@ mod tests {
         let page = read(&restarted, 9000);
         assert!(page.lost);
         assert_eq!(numbers(&page), [5001]);
+    }
+
+    #[test]
+    fn a_gap_is_noticed_once() {
+        let log = EventLog::starting_after(10);
+        let first = log.push(&"a".to_string());
+        log.mark_lost();
+        let page = read(&log, first);
+        assert!(page.lost && page.events.is_empty());
+        log.push(&"b".to_string());
+        let page = read(&log, page.last_number);
+        assert!(!page.lost);
+        assert_eq!(page.events[0].event, "b");
+        assert!(read(&log, first).lost);
     }
 
     #[test]

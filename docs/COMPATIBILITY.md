@@ -141,13 +141,47 @@ Different from OPC UA or left out:
 
 - The `CurrentState` of the job order receiver is left out. The state of each
   job is in `JobOrderList`.
-- Filters for results know comparisons, `Between`, `InList`, `IsNull`, `And`,
-  `Or` and `Not`. A request with other operators has a negative `Error`.
+- Filters for results know comparisons, `Like`, `Between`, `InList`, `IsNull`,
+  `And`, `Or` and `Not`. A request with other operators has a negative `Error`.
 - Results whose id is empty or contains `/` cannot be part of a path. The
   methods return them, the folder `Results` does not show them.
 - Limits against overload: 100 levels of nesting, 16 MiB for all job orders of
-  a machine, 1000 operands in a filter.
+  a machine, 1000 operands in a filter, 1000 characters in a pattern.
 - File transfer, components, counters, maintenance and OPC UA alarms.
+
+### Compared with OPC UA
+
+`interop/machinery.sh` operates the Rust example and an OPC UA server, made with
+the official .NET packages 2.0.4, in the same way with the same Rust client. A
+bridge written in Rust (`interop/opcua-bridge`) translates between OPC UA and
+WOOPSA. Compared are: identification, states, process value, setpoint and power;
+a job order that uses every field of every structure, also as the .NET SDK
+itself has understood it; the 11 methods for job orders in 7 situations each
+(unknown order and all six states) with return code and resulting state; the
+events and responses of two jobs, one of them interrupted; energy; results with
+their methods, filters and handles. Only times and generated ids are ignored.
+A second check kills and freezes the OPC UA server and expects errors instead of
+old values, a new connection and the hint that events may be lost.
+
+The answers are the same except for the following points, which the comparison
+lists with the expected values. Anything else makes it fail.
+
+| Topic | Rust | .NET packages 2.0.4 |
+|---|---|---|
+| Texts of states | with the language `en` | without |
+| Path to substates | `HasComponent` | `HasSubStateMachine`; the NodeSet has both |
+| Names of substates in events | with namespace | without, unlike in its lists |
+| Response after `Clear` | removed, as OPC 10031-4, 6.2.7.1 demands | is kept |
+| `AcknowledgeResults` with an unknown id | `Error` is not 0, as OPC 40001-101, Table 12 demands | `Error` is 0 |
+| Acknowledged results | removed | are kept |
+| Unknown result, unknown handle | own numbers below 0 | another number, the call fails |
+| Filter with an unknown field | reports an error | finds nothing |
+| Filter that finds nothing | with a handle | without |
+
+The packages leave events and responses of job orders to the application, so the
+server in `interop/opcua-machinery-server` creates them.
+Behind a server that does not send them, the bridge has no events of job orders
+either; their states are in `JobOrderList`.
 
 ## Clauses of the specification
 

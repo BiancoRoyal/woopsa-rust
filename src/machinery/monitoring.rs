@@ -307,12 +307,25 @@ impl ProcessValueStatus {
     }
 }
 
-#[derive(Debug)]
+type SetpointWriter = Box<dyn Fn(f64) -> Result<f64, WoopsaError> + Send + Sync>;
+
 struct Setpoint {
     value: Current<f64>,
     deviations: Limits,
     in_percent: bool,
-    writable: bool,
+    /// If clients can change it: what the machine does then.
+    writer: Option<SetpointWriter>,
+}
+
+impl std::fmt::Debug for Setpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Setpoint")
+            .field("value", &self.value)
+            .field("deviations", &self.deviations)
+            .field("in_percent", &self.in_percent)
+            .field("writable", &self.writer.is_some())
+            .finish()
+    }
 }
 
 /// A measured value with its unit, range and limits, and possibly a setpoint.
@@ -335,6 +348,7 @@ pub struct ProcessValue {
     range: Range,
     limits: Limits,
     value: Current<f64>,
+    reported_status: Current<ProcessValueStatus>,
     setpoint: Option<Setpoint>,
 }
 
@@ -367,6 +381,7 @@ impl ProcessValue {
             range,
             limits: Limits::default(),
             value: Current::default(),
+            reported_status: Current::default(),
             setpoint: None,
         })
     }
@@ -384,7 +399,7 @@ impl ProcessValue {
             value: Current::new(finite(value)?),
             deviations: Limits::default(),
             in_percent: false,
-            writable: false,
+            writer: None,
         });
         Ok(self)
     }
@@ -410,8 +425,18 @@ impl ProcessValue {
 
     /// Lets clients change the setpoint within the range. The machine sees it
     /// with [`setpoint`](Self::setpoint).
-    pub fn with_writable_setpoint(mut self) -> Result<Self, WoopsaError> {
-        self.setpoint_mut()?.writable = true;
+    pub fn with_writable_setpoint(self) -> Result<Self, WoopsaError> {
+        self.with_setpoint_writer(Ok)
+    }
+
+    /// Lets clients change the setpoint within the range, if the machine
+    /// agrees: `writer` passes the new one on and returns what was applied, or
+    /// an error. It may block.
+    pub fn with_setpoint_writer(
+        mut self,
+        writer: impl Fn(f64) -> Result<f64, WoopsaError> + Send + Sync + 'static,
+    ) -> Result<Self, WoopsaError> {
+        self.setpoint_mut()?.writer = Some(Box::new(writer));
         Ok(self)
     }
 
@@ -447,11 +472,27 @@ impl ProcessValue {
         Ok(())
     }
 
+    /// The setpoint is not known any more.
+    pub fn clear_setpoint(&self) {
+        if let Some(setpoint) = &self.setpoint {
+            setpoint.value.set(None);
+        }
+    }
+
+    /// Sets the status if the machine finds it out itself; `None` for
+    /// calculating it.
+    pub fn set_status(&self, status: impl Into<Option<ProcessValueStatus>>) {
+        self.reported_status.set(status);
+    }
+
     /// Which limit is reached. Absolute limits come before deviations, and
     /// critical ones before others.
     #[must_use]
     pub fn status(&self) -> ProcessValueStatus {
         use ProcessValueStatus as S;
+        if let Some(status) = self.reported_status.get() {
+            return status;
+        }
         let setpoint = self.setpoint.as_ref();
         let deviations = setpoint.map_or(Limits::default(), |setpoint| setpoint.deviations);
         if self.limits == Limits::default() && deviations == Limits::default() {
@@ -526,14 +567,13 @@ impl ProcessValue {
             setpoint.ok_or_else(|| WoopsaError::other("There is no current value"))
         };
         let range = Some(self.range.clone());
-        let mut node = variable("ProcessValueSetpoint", read, &self.unit, range);
-        if setpoint.writable {
-            let (reader, writer) = (Arc::clone(self), Arc::clone(self));
-            node.add_property(
+        let mut node = variable("ProcessValueSetpoint", read.clone(), &self.unit, range);
+        if setpoint.writer.is_some() {
+            let writer = Arc::clone(self);
+            node.add_writable_property_fallible(
                 "Value",
                 WoopsaValueType::Real,
-                // A setpoint that clients can change always has a value.
-                Box::new(move || reader.setpoint().unwrap_or_default().into()),
+                Box::new(move || read().map(WoopsaValue::from)),
                 Box::new(move |value| {
                     let number = value.as_f64()?;
                     if !(writer.range.low..=writer.range.high).contains(&number) {
@@ -542,8 +582,10 @@ impl ProcessValue {
                             writer.range.low, writer.range.high
                         )));
                     }
-                    writer.set_setpoint(number)?;
-                    Ok(number.into())
+                    let write = writer.setpoint.as_ref().and_then(|s| s.writer.as_ref());
+                    let applied = write.map_or(Ok(number), |write| write(number))?;
+                    writer.set_setpoint(applied)?;
+                    Ok(applied.into())
                 }),
             );
         }
@@ -958,5 +1000,31 @@ mod tests {
         assert_eq!(point.get(Measurement::Volume), Some(2.5));
         point.set(Measurement::Volume, None).unwrap();
         assert_eq!(point.get(Measurement::Volume), None);
+    }
+
+    #[test]
+    fn the_machine_decides_about_its_setpoint() {
+        let value = (pressure().with_setpoint(100.0))
+            .and_then(|value| {
+                value.with_setpoint_writer(|setpoint| match setpoint {
+                    150.0.. => Err(WoopsaError::other("too much for the seal")),
+                    applied => Ok(applied.floor()),
+                })
+            })
+            .unwrap();
+        let value = Arc::new(value);
+        let node = value.node("Pressure");
+        let setpoint = node.item("ProcessValueSetpoint").unwrap();
+        assert!(setpoint.write_property("Value", 160.0.into()).is_err());
+        assert_eq!(value.setpoint(), Some(100.0));
+        assert!(setpoint.write_property("Value", 120.7.into()).is_ok());
+        assert_eq!(value.setpoint(), Some(120.0));
+        value.clear_setpoint();
+        assert!(setpoint.read_property("Value").is_err());
+
+        value.set_status(ProcessValueStatus::AboveHighLimit);
+        assert_eq!(value.status(), ProcessValueStatus::AboveHighLimit);
+        value.set_status(None);
+        assert_eq!(value.status(), ProcessValueStatus::None);
     }
 }

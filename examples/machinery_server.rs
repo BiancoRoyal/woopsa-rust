@@ -106,7 +106,11 @@ impl Press {
         let planned = order
             .parameter("RunsPlanned")
             .and_then(|value| value.as_f64());
-        let planned = planned.unwrap_or(1.0);
+        // 0 stands for as many as possible until a client ends the job.
+        let planned = match planned.unwrap_or(1.0) {
+            0.0 => f64::INFINITY,
+            planned => planned,
+        };
         let mut pressures = Vec::new();
         while (pressures.len() as f64) < planned {
             // Clients can pause, stop or abort the job at any time.
@@ -129,11 +133,11 @@ impl Press {
             self.consume(WATTS_PRESSING, TIME_PER_PART)?;
             std::thread::sleep(TIME_PER_PART);
             pressures.push(pressure);
-            let parts = pressures.len() as f64;
+            let parts = pressures.len() as u32;
             // Fails if a client has ended the job, which the next round notices.
             let _ = self.jobs.update_response(id, |response| {
                 response.set_data("RunsCompleted", parts);
-                response.set_data("GoodQuantity", parts);
+                response.set_data("GoodQuantity", f64::from(parts));
             });
         }
 
