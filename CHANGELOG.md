@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.1 (not released yet)
+## 1.2.1 (2026-12-29)
 
 Implements the WOOPSA specification 1.2.1 completely.
 

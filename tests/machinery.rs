@@ -120,7 +120,11 @@ impl Plant {
 impl Drop for Plant {
     /// Ends the server together with its open connections.
     fn drop(&mut self) {
-        self.server.take().unwrap().shutdown_background();
+        let server = self.server.take().unwrap();
+        // Waits, or the server may still answer for a moment. On a thread of its
+        // own, because the tests run inside of a runtime.
+        let ended = std::thread::spawn(move || server.shutdown_timeout(Duration::from_secs(5)));
+        ended.join().unwrap();
     }
 }
 
