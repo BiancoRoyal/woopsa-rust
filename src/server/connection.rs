@@ -13,6 +13,10 @@ use tokio::time::Sleep;
 /// notices progress only after a third of a buffer of up to 4 MB was sent.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 
+/// How much is handed to the system at once. Windows accepts a single write of
+/// any size, so a client that reads nothing would go unnoticed.
+const WRITE_SIZE: usize = 64 * 1024;
+
 /// Fails when the client does not read its answers, which would otherwise stay
 /// in memory for as long as it likes.
 pub(super) struct Connection<Stream> {
@@ -55,6 +59,7 @@ impl<Stream: AsyncWrite + Unpin> AsyncWrite for Connection<Stream> {
         context: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let data = &data[..data.len().min(WRITE_SIZE)];
         let result = Pin::new(&mut self.stream).poll_write(context, data);
         self.limit(context, result)
     }
@@ -64,6 +69,10 @@ impl<Stream: AsyncWrite + Unpin> AsyncWrite for Connection<Stream> {
         context: &mut Context<'_>,
         data: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        if data.iter().map(|part| part.len()).sum::<usize>() > WRITE_SIZE {
+            let first = data.iter().find(|part| !part.is_empty());
+            return self.poll_write(context, first.map_or(&[], |part| part));
+        }
         let result = Pin::new(&mut self.stream).poll_write_vectored(context, data);
         self.limit(context, result)
     }
@@ -123,6 +132,26 @@ mod tests {
         tokio::time::sleep(WRITE_TIMEOUT * 2).await;
         let error = writing.await.unwrap().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn large_answers_are_written_in_pieces() {
+        let (stream, mut client) = tokio::io::duplex(WRITE_SIZE * 10);
+        let mut connection = Connection {
+            stream,
+            stalled: None,
+        };
+        let large = vec![7; WRITE_SIZE * 3];
+        assert_eq!(connection.write(&large).await.unwrap(), WRITE_SIZE);
+        let parts = [&[][..], &[1; 10], &large].map(io::IoSlice::new);
+        assert_eq!(connection.write_vectored(&parts).await.unwrap(), 10);
+        let parts = [&large[..], &[1; 10]].map(io::IoSlice::new);
+        assert_eq!(connection.write_vectored(&parts).await.unwrap(), WRITE_SIZE);
+        drop(connection);
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        let expected = [&large[..WRITE_SIZE], &[1; 10], &large[..WRITE_SIZE]].concat();
+        assert!(received == expected);
     }
 
     fn large_answer() -> axum::Router {

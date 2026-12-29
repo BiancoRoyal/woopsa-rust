@@ -33,9 +33,9 @@ jobs:
             cargo clippy --no-default-features --features "$feature" --all-targets -- -D warnings
           done
       - name: Test (default features)
-        run: cargo test
+        run: cargo test --no-fail-fast
       - name: Test (all features)
-        run: cargo test --all-features
+        run: cargo test --all-features --no-fail-fast
 
   msrv:
     runs-on: ubuntu-latest
