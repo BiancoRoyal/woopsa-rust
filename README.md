@@ -51,6 +51,7 @@ root.add_item(Arc::new(device));
 | `server` | off     | axum-based WOOPSA server, subscriptions, multi-request |
 | `client` | off     | reqwest-based async client          |
 | `tls`    | off     | HTTPS serving (rustls), self-signed certificate helper — implies `server` |
+| `machinery` | off  | machines as in OPC UA for Machinery: jobs, process values, energy, results — combine with `server` or `client` |
 | —        | ✓       | protocol core: types, values, paths, links, JSON envelopes |
 
 ## Security: HTTP Basic Auth & TLS
@@ -104,7 +105,7 @@ Try it: `WOOPSA_USER=operator WOOPSA_PASS=secret WOOPSA_CA_FILE=ca.pem cargo run
 
 ```toml
 [dependencies]
-woopsa = { version = "0.3", features = ["server"] }
+woopsa = { version = "1.2", features = ["server"] }
 ```
 
 ```rust,no_run
@@ -156,6 +157,7 @@ let interval = Duration::from_millis(100);
 channel.register("/WeatherStation/Temperature", interval, interval).await?;
 loop {
     match channel.wait_notifications().await {
+        // A value is `Null` when its property cannot be read.
         Ok(batch) => println!("{batch:?}"),
         Err(WoopsaError::NotificationsLost(why)) => eprintln!("gap: {why}"),
         Err(error) => return Err(error),
@@ -169,37 +171,92 @@ loop {
 The server is meant to run for months next to a machine, so one client or one
 slow getter must not stop the others:
 
-| Limit | Default | Changed by |
-|---|---|---|
-| Subscription channels | 10 000 | `SubscriptionConfig::max_channels` |
-| Subscriptions | 100 000 | `SubscriptionConfig::max_subscriptions` |
-| Memory for queued values | 256 MiB, then values are dropped and reported as lost | `SubscriptionConfig::max_memory` |
-| … of one channel | 32 MiB | `SubscriptionConfig::max_channel_memory` |
-| Request body | 2 MB, received within 60 s | |
-| Answer of a `MultiRequest` | 16 MiB, later requests are not executed | |
-| Clients that send no complete request, or read no answer | closed after 30 s, or 60 s | use `serve_http` or `serve_tls` |
-| Client: time per request | 60 s | `WoopsaClient::with_request_timeout` |
-| Client: size of an answer | 64 MiB | `WoopsaClient::with_max_response_size`, at least 17 MiB for subscriptions |
+- Connections, requests, subscriptions, their memory and all times are limited.
+  The defaults work without any setting; `ServerLimits`, `SubscriptionConfig` and
+  the methods of `WoopsaClient` change them.
+- **[docs/LIMITS.md](docs/LIMITS.md) lists every limit with its default, a
+  suggested range and the reason.** Look at it if clients are not trusted, or if
+  the server runs on a small computer.
+- Dropping the future of `serve_http` or `serve_tls`, for example in `select!`
+  with `tokio::signal::ctrl_c()`, stops the server and closes all connections.
+  After that, no command is begun any more, not even the rest of a
+  `MultiRequest`. One that is running just then is completed, but the client does
+  not get the answer.
+- The same holds when a client gives up or disconnects: what has not begun by
+  then is not executed.
+- A subscriber receives `Null` when a getter fails or panics, and the value once
+  it can be read again. A getter that hangs reports nothing, so give device
+  access a timeout.
 
 - Getters, setters and methods may block; they run on threads of their own.
   tokio provides 512 of them, and subscriptions use at most 256. A getter that
   never returns occupies its thread for good, so give device access a timeout.
+  To end a program in spite of it, use `Runtime::shutdown_timeout`.
   If more than 256 subscribed getters hang at the same time, all notifications
   wait until one of them returns.
 - Waiting clients need no thread.
 - Browsers may only write and invoke from pages of the same origin. Allow others
   with `allow_origins(router, ["https://hmi.example"])`. A reverse proxy must
   forward the original `Host` header, or its public address must be listed.
-- Without authentication, anyone who reaches the server can operate the machine,
-  including websites that redirect their own name to it (DNS rebinding). Use
-  `AuthConfig` unless the network is closed.
+- Without authentication, anyone who reaches the server can operate the machine.
+  Use `AuthConfig` unless the network is closed.
+- Without `AuthConfig`, pages of the server itself may only write and invoke if
+  it is reached by an address or a local name (`press`, `press.local`,
+  `.internal`, `.home.arpa`). Any website could let its own public name point to
+  the server (DNS rebinding), so list such names with `allow_origins`.
 - A page of the same host may write over HTTPS although it was loaded over plain
   HTTP. Do not serve pages over HTTP next to it.
 - The server speaks HTTP/1.1.
-- The number of connections is not limited; the operating system or a reverse
-  proxy has to do that.
 - The client never follows redirects, because they could lead a write command
   or the credentials to another server.
+- The client uses the proxy that the environment names (`HTTP_PROXY` and others).
+  Over plain HTTP that proxy sees commands and credentials;
+  `WoopsaClient::without_proxy` connects directly.
+- The client evaluates answers above 64 KiB on a thread of its own, so they do
+  not hold up other tasks.
+- Parsed JSON needs up to 60 times the memory of its text. Lower
+  `with_max_response_size` for servers that are not trusted.
+
+## Machines as in OPC UA for Machinery
+
+The feature `machinery` describes a machine with the names, fields, methods,
+states and return codes of the OPC UA companion specifications: ISA-95 job
+orders and their responses, process values, energy and results.
+
+```rust,no_run
+# #[cfg(all(feature = "server", feature = "machinery"))]
+# async fn go() -> Result<(), Box<dyn std::error::Error>> {
+use std::sync::Arc;
+use woopsa::WoopsaObject;
+use woopsa::machinery::{Identification, JobManagement, Machine, machines};
+
+let jobs = Arc::new(JobManagement::default()); // the machine takes its orders from here
+let press = Machine::new("Press", &Identification::default())?.with_jobs(jobs.clone());
+let mut root = WoopsaObject::root();
+root.add_item(Arc::new(machines([press])));
+woopsa::server::serve(root, "127.0.0.1:8080".parse()?).await?;
+# Ok(())
+# }
+```
+
+`MachineClient` is the other side. Two examples show a complete job, from the
+order to the acknowledged result:
+
+```text
+cargo run --example machinery_server --features server,machinery
+cargo run --example machinery_client --features client,machinery
+```
+
+A third one works off ten orders for wooden products, from a dowel without any
+details to a log house with 400 kinds of material, and checks every answer:
+
+```text
+cargo run --example woodworking --features server,client,machinery
+```
+
+This is the same information over WOOPSA, not an OPC UA server: OPC UA clients
+cannot connect to it. What is covered and what is not is listed in
+[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#machines).
 
 ## Protocol coverage
 
@@ -228,13 +285,13 @@ The version line targets **spec conformance**: a `woopsa` release `1.2.x`
 implements WOOPSA specification v1.2.x completely (every normative clause,
 including both native extensions, authenticated and unauthenticated operation).
 
-- **0.3** (released) — conformance test suite, compliance test tool, checks
-  against the C# and JavaScript reference servers
-- **1.2.1** (next) — authentication, TLS, reconnecting client, a test for every
+- **1.2.1** — authentication, TLS, reconnecting client, a test for every
   normative clause, and the feature `machinery` with the information models of
-  OPC UA for Machinery
+  OPC UA for Machinery. [CHANGELOG.md](CHANGELOG.md) lists what changes for
+  users of 0.3.
+- **1.3 and later** — a derive macro, a blocking client, tracing, benchmarks
 
-See [docs/ROADMAP-v1.2.x.md](docs/ROADMAP-v1.2.x.md) for the steps.
+See [docs/ROADMAP-v1.2.x.md](docs/ROADMAP-v1.2.x.md).
 
 ## Contributing
 

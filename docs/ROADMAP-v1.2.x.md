@@ -1,93 +1,34 @@
 # WOOPSA Rust — Roadmap v1.2.x
 
-Versionierung und Planung sind an die **WOOPSA-Spezifikation v1.2.x** gebunden
-(aktuell v1.2.1, 05.07.2022): eine `woopsa`-Crate-Version `1.2.x` bedeutet
-*implementiert die Spec 1.2.x vollständig und konform* — bis inklusive aller
-optionalen Bestandteile, die die Referenzimplementierungen bieten. Daran
-schließen sich Komfort- und Ökosystem-Themen als 1.3+/2.0 an.
+Die Version folgt der **WOOPSA-Spezifikation v1.2.x** (aktuell v1.2.1,
+05.07.2022): Eine `woopsa`-Version `1.2.x` setzt die Spezifikation 1.2.x
+vollständig um, mit beiden Erweiterungen und mit oder ohne Anmeldung. Nach 0.3.0
+kommt deshalb direkt 1.2.1, ohne Zwischenversionen.
 
-## Status heute (v0.2.0, Branch `feature/woopsa-v0.2`)
+## 1.2.1
 
-Abgedeckt: Kern-Protokoll (10 Werttypen, Pfad/Link, Fehler mit HTTP-Mapping,
-JSON-Envelopes wire-kompatibel zur C#-Referenz), alle 4 Verbs über HTTP,
-MultiRequest, SubscriptionService (mit Initialwert-Benachrichtigung,
-Overflow-Acknowledge, Channel-Lifetime), asynchroner Client, CI
-(Linux/macOS/Windows + MSRV 1.85), 42 Tests, clippy-strict, Doctests.
+| Teil | Beleg |
+|---|---|
+| Jede normative Aussage der Spezifikation | Matrix in `COMPATIBILITY.md`, `tests/conformance/spec_v1_2_1.rs` |
+| Datenaustausch mit den Originalen in C# und JavaScript | `interop/run.sh`, `woopsa-ctt`, beide in der CI |
+| HTTP Basic Auth und TLS | `tests/auth.rs`, `tests/tls.rs`, `interop/run.sh` |
+| Abos überstehen Abbrüche und Neustarts, Lücken werden gemeldet | `tests/reconnect.rs`, `tests/hardening.rs` |
+| Maschinen wie in OPC UA for Machinery (Feature `machinery`) | `tests/machinery.rs`, `interop/machinery.sh` gegen einen echten OPC-UA-Server |
+| Beschädigte Anfragen | `tests/malformed_input.rs` |
+| Feindliche Clients, Server und Gateways, Anhalten, defekte Sensoren | `tests/resilience.rs` |
+| Aufträge verschiedenster Struktur | `examples/woodworking`, in `interop/machinery.sh` auch gegen einen echten OPC-UA-Server |
+| Speicher, Tasks und CPU wachsen nicht an | `tests/soak.rs`; in der CI eine Minute für Speicher und Tasks, die CPU erst ab 10 Minuten, also im Lauf vor der Freigabe |
+| Stabile öffentliche API | Durchsicht, Änderungen in `CHANGELOG.md` |
 
-## M1 (v0.3) — Konformanz abschließen
+Offen ist nur die Freigabe.
 
-Ziel: jeden Norm-Satz der Spec v1.2.1 erfüllen bzw. durch Tests belegen.
+## 1.3 und später
 
-- **Spez-Konformitäts-Suite**: systematische Testabdeckung je Spez-Abschnitt
-  (Value-Typen, Verbs, Errors, Extensions) mit Spec-Zitaten als Testnamen
-  (`tests/conformance/spec_v1_2_1.rs`).
-- **CTT (Compliance Test Tool)**: ausführbares Cargo-Tool `woopsa-ctt`, das
-  beliebige WOOPSA-Server prüft (Vollständigkeit der Verbs, Error-Codes
-  404/400/500, Envelope-Formen, MultiRequest-/Subscription-Roundtrips).
-- **Interop-Harness**: C#-DemoServer (dotnet) und JS-Node-Server als Fixtures,
-  gegen die der Rust-Client läuft; umgekehrt prüft das CTT den Rust-Server.
-- **Interop-Korrektheit offener Punkte**: negative TimeSpan (Spec erlaubt
-  negative Sekunden — `as_duration` lehnt sie derzeit ab; zusätzlich als
-  f64-Pfad testen), JS-Referenz-Defaults (Monitor 0.02 s / Publish 0.05 s) als
-  Client-Defaults übernehmen.
-- **Link-Handling**: `ResourceUrl`-Roundtrip-Tests; WoopsaLink-Dekodierung an
-  der Servergrenze.
+Nichts davon verlangt die Spezifikation 1.2.1:
 
-Release-Kriterium: jeder Spec-Abschnitt ist durch die Conformance-Suite
-abgedeckt.
-
-## M2 — Authentifizierung und Transport-Härte (erscheint mit 1.2.1)
-
-- **HTTP Basic Auth** (C#-`WWWAuthenticator`-Modell) für Server und Client.
-- **TLS**: `serve_tls` im Server; der Client prüft Zertifikate immer und kann
-  einer eigenen CA vertrauen.
-- **Resilienz**: Verbindungs- und Wartezeiten sind begrenzt. Abos überstehen
-  Verbindungsabbrüche und Serverneustarts; mögliche Lücken werden gemeldet.
-
-Beleg: `tests/auth.rs`, `tests/tls.rs`, `tests/reconnect.rs` und der
-Datenaustausch mit der C#-Referenz (`docs/interop-reproduction.md`).
-
-## M3 (v0.5) — Ergonomie und Ökosystem
-
-- **`woopsa-derive`** Proc-Macro: `#[derive(WoopsaExpose)]` auf eigenen
-  Structs generiert die `WoopsaNode`-Implementierung — der endgültige
-  Reflection-Ersatz.
-- **Blocking-Client** (Feature `blocking`): dieselbe API synchron für
-  CLI-/Embedded-Nutzer ohne Runtime.
-- **Subscription-Comfort-API**: `client.subscribe(path, |value| …)` mit
-  Auto-Reconnect und Backpressure-Handling.
-- **Client-Defaults** analog JS-Referenz, konfigurierbar.
-
-Release-Kriterium: das WeatherStation-Example läuft per derive-Macro ohne
-manuelle Builder.
-
-## M4 (v1.0) — Produktionsreife
-
-- Last-/Soaking-Tests (große Bäume, viele Subscriptions, lange Laufzeiten).
-- Strukturierte `tracing`-Integration (feature-gated).
-- Criterion-Benchmarks für Resolver und Envelope-Serialisierung; Leistungsbudget
-  im CI (keine >10 %-Regression).
-- Semver-stabile Public-API, API-Review, Dokumentationspolitur (docs.rs mit
-  Beispielen je Public-Item).
-
-`1.0` = Spec 1.2.1 vollständig implementiert + produktionsgetestet.
-
-## M5 (v1.2.0) — „Spec-Deckungsgleichheit"
-
-- **Formale Selbstauskunft** über Spec-Konformanz: jede optionale Erweiterung
-  implementiert (SubscriptionService **und** MultiRequest, Betrieb mit und ohne
-  Auth); `docs/COMPATIBILITY.md` mapt jedes Spec-Kapitel auf Crate-Module und
-  Tests.
-- **Interop-Zertifikat**: CTT läuft grün gegen C#- und JS-Referenzserver in CI.
-
-## M6 (v1.2.1) — Wartungsmodus
-
-- Tracking eventueller Spez-Änderungen im WOOPSA-Projekt; letzte Spec-Revision
-  dauerhaft als `docs/SPEC-SNAPSHOT.md` archiviert.
-- Nur Bugfixes; neue Features gehen in 1.3+/2.0 (WebSocket-Endpunkt für
-  Subscriptions, Discovery/Caching, OPC-UA-Bridge-Überlegungen).
-
-## Bewusst nicht in v1.2.x
-
-WebSocket-Transport, OPC-UA-Bridge, `meta`-Caching/Discovery — die Spec 1.2.x
-fordert nichts davon; Themen für 1.3+/2.0.
+- `woopsa-derive`: `#[derive(WoopsaExpose)]` erzeugt die `WoopsaNode`-Umsetzung
+- Client ohne async-Laufzeit, Abos mit Rückruffunktion
+- `tracing`, Benchmarks mit Leistungsbudget in der CI
+- WebSocket-Transport, Zwischenspeichern von `meta`, Auffinden von Servern
+- eine OPC-UA-Bridge als Produkt; die vorhandene in `interop/opcua-bridge` ist
+  ein Prüfmittel ohne Verschlüsselung und wird nicht veröffentlicht

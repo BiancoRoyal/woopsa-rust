@@ -1,6 +1,6 @@
 [package]
 name = "woopsa"
-version = "0.3.0"
+version = "1.2.1"
 authors = ["Klaus Landsdorf (biancode)"]
 edition = "2024"
 rust-version = "1.85"
@@ -11,13 +11,17 @@ categories = ["network-programming", "web-programming::http-server"]
 repository = "https://github.com/BiancoRoyal/woopsa-rust"
 documentation = "https://docs.rs/woopsa"
 readme = "README.md"
-include = ["/src", "/examples", "/tests", "/docs", "/README.md", "/LICENSE"]
+include = ["/src", "/examples", "/tests", "/docs", "/README.md", "/CHANGELOG.md", "/LICENSE"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []
 server = ["dep:axum", "dep:axum-server", "dep:hyper", "dep:http-body-util", "dep:tokio", "dep:serde_json", "dep:form_urlencoded", "dep:base64"]
 client = ["dep:reqwest", "dep:tokio", "dep:serde_json", "dep:form_urlencoded", "dep:base64"]
 tls = ["server", "axum-server/tls-rustls", "dep:rustls", "dep:rcgen"]
+machinery = ["dep:serde_json"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -58,10 +62,24 @@ name = "interop_check"
 path = "examples/interop_check.rs"
 required-features = ["server", "client"]
 
+[[example]]
+name = "machinery_server"
+path = "examples/machinery_server.rs"
+required-features = ["server", "machinery"]
+
+[[example]]
+name = "machinery_client"
+path = "examples/machinery_client.rs"
+required-features = ["client", "machinery"]
+
 [[bin]]
 name = "woopsa-ctt"
 path = "src/bin/ctt.rs"
 required-features = ["client"]
+
+[[example]]
+name = "woodworking"
+required-features = ["server", "client", "machinery"]
 
 [[test]]
 name = "server_integration"
@@ -107,3 +125,28 @@ required-features = ["server", "client"]
 name = "reconnect"
 path = "tests/reconnect.rs"
 required-features = ["server", "client"]
+
+[[test]]
+name = "machinery"
+path = "tests/machinery.rs"
+required-features = ["server", "client", "machinery"]
+
+[[test]]
+name = "malformed_input"
+path = "tests/malformed_input.rs"
+required-features = ["server", "machinery"]
+
+[[test]]
+name = "soak"
+path = "tests/soak.rs"
+required-features = ["server", "client", "tls", "machinery"]
+
+[[test]]
+name = "woodworking"
+path = "tests/woodworking.rs"
+required-features = ["server", "client", "machinery"]
+
+[[test]]
+name = "resilience"
+path = "tests/resilience.rs"
+required-features = ["server", "client", "tls", "machinery"]

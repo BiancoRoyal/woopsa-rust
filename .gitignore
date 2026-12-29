@@ -14,3 +14,5 @@ coverage/
 /interop/**/bin/
 /interop/**/obj/
 /interop/**/node_modules/
+/interop/**/target/
+!/interop/opcua-bridge/src/bin/

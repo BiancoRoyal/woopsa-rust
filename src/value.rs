@@ -161,7 +161,7 @@ impl WoopsaValue {
     }
 
     /// Create a JsonData value from a serializable payload.
-    #[cfg(any(feature = "server", feature = "client"))]
+    #[cfg(any(feature = "server", feature = "client", feature = "machinery"))]
     pub fn from_json_value(json: serde_json::Value) -> Result<Self, WoopsaError> {
         serde_json::to_string(&json)
             .map(|text| WoopsaValue {
@@ -262,7 +262,7 @@ impl WoopsaValue {
     }
 
     /// Parsed JSON for JsonData values.
-    #[cfg(any(feature = "server", feature = "client"))]
+    #[cfg(any(feature = "server", feature = "client", feature = "machinery"))]
     pub fn as_json(&self) -> Result<serde_json::Value, WoopsaError> {
         match self.value_type {
             WoopsaValueType::JsonData => serde_json::from_str(&self.as_text)
@@ -389,7 +389,7 @@ mod tests {
         assert!(WoopsaValueType::from_wire_name("logical").is_err());
     }
 
-    #[cfg(any(feature = "server", feature = "client"))]
+    #[cfg(any(feature = "server", feature = "client", feature = "machinery"))]
     #[test]
     fn json_values_round_trip() {
         assert_eq!(

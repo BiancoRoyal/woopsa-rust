@@ -1,6 +1,6 @@
 # TODO
 
-Completed with v0.2.0 (single crate `woopsa`, branch `feature/woopsa-v0.2`):
+Completed with v0.2.0:
 
 ## Core implementation
 - [x] Value types (all ten, spec v1.2.1)
@@ -28,27 +28,28 @@ Completed with v0.2.0 (single crate `woopsa`, branch `feature/woopsa-v0.2`):
 - [x] Client↔server round-trip tests
 - [x] CI: fmt + strict clippy + tests on Linux/macOS/Windows + MSRV 1.85
 
-## Open — roadmap to v1.2.x (spec-parity releases)
+## 1.2.1
 
-See [docs/ROADMAP-v1.2.x.md](docs/ROADMAP-v1.2.x.md) for the full plan.
+- [x] Specification conformance: a test for every normative clause, the matrix
+      in `docs/COMPATIBILITY.md`, `woopsa-ctt`, runs against the C# and
+      JavaScript originals in CI
+- [x] HTTP Basic authentication, TLS, client timeouts and reconnect
+- [x] Feature `machinery`: ISA-95 job orders and responses, process values,
+      energy and results as in OPC UA for Machinery, with two examples
+- [x] Comparison with a real OPC UA server through a bridge
+      (`interop/machinery.sh`)
+- [x] Review of the public API, see `CHANGELOG.md`
+- [x] Damaged requests (`tests/malformed_input.rs`)
+- [x] Soak test: memory, tasks and CPU must not grow; a short version in CI
+- [x] Hostile clients, servers and gateways, stopping, broken sensors
+      (`tests/resilience.rs`)
+- [x] Ten job orders of different structure, also through a real OPC UA server
+      (`examples/woodworking`)
+- [ ] Release
 
-- [x] v0.3: spec-conformance suite + CTT (compliance test tool) + interop
-      harness against C#/JS reference servers; negative TimeSpan, JS interval
-      defaults
-- [x] 1.2.1: HTTP Basic Auth (C# `WWWAuthenticator` model), TLS, client
-      timeouts/reconnect
-- [x] 1.2.1: `jiff` replaces `chrono` (reported as unmaintained,
-      RUSTSEC-2026-0543); a test for every normative clause; interop run with
-      the C# and JavaScript originals in CI
-- [ ] v0.5: `woopsa-derive` proc-macro, blocking client, subscribe-callback API
-- [ ] v1.0: production hardening (soak tests, tracing, benchmarks, stable API)
-- [x] 1.2.1: formal compatibility matrix (`docs/COMPATIBILITY.md`)
-- [ ] automated release process (publish on tag)
-- [ ] example `isa95_job_order`: receive an ISA-95 JobOrder and return the
-      matching JobOrderResponse as JSON (`JsonData` methods/properties),
-      structured like the ISA-95 job types used by OPC UA for Machinery
-  - goal: a data model compatible with the OPC UA Machinery specs, covering
-    Jobs (job management), Energy, Result (result transfer) and ProcessValues
-  - check field names and state values against the published specs/NodeSets
-  - prove it with real data: send a job order, follow its state through a
-    subscription, receive the response, compare content on both sides
+## 1.3 and later
+
+- [ ] `woopsa-derive` proc-macro
+- [ ] Blocking client, subscribe-callback API
+- [ ] `tracing`, benchmarks
+- [ ] Automated release process (publish on tag)

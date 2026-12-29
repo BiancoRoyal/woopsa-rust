@@ -107,9 +107,18 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
             == 0
 }
 
-async fn authenticate(State(auth): State<AuthConfig>, request: Request, next: Next) -> Response {
+/// Marks requests with valid credentials.
+#[derive(Clone)]
+pub(super) struct Authenticated;
+
+async fn authenticate(
+    State(auth): State<AuthConfig>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let authorization = request.headers().get(header::AUTHORIZATION);
     if authorization.is_some_and(|value| auth.accepts(value)) {
+        request.extensions_mut().insert(Authenticated);
         return next.run(request).await;
     }
     discard_request(request).await;

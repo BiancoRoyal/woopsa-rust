@@ -12,12 +12,6 @@ pub fn path_segments(path: &str) -> Vec<&str> {
     path.split('/').filter(|s| !s.is_empty()).collect()
 }
 
-/// Number of segments (helper for bounds checks in tests).
-#[must_use]
-pub fn path_depth(path: &str) -> usize {
-    path_segments(path).len()
-}
-
 /// Canonical form: `/a/b/c`, root is `/`.
 #[must_use]
 pub fn normalize(path: &str) -> String {

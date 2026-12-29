@@ -121,7 +121,11 @@ async fn a_getter_that_panics_later_keeps_its_subscription() {
         1
     );
     broken.store(true, Ordering::SeqCst);
-    tokio::time::sleep(50 * MS).await;
+    let unknown = &channel.wait_notifications().await.unwrap()[0]["Value"];
+    assert_eq!(
+        (&unknown["Value"], &unknown["Type"]),
+        (&Value::Null, &"Null".into())
+    );
     value.store(2, Ordering::SeqCst);
     broken.store(false, Ordering::SeqCst);
     assert_eq!(
@@ -206,12 +210,10 @@ async fn channels_subscriptions_and_memory_are_bounded() {
             .into()
     };
     root.add_property_readonly("Text", Type::Text, Box::new(text));
-    let config = SubscriptionConfig {
-        max_channels: 2,
-        max_subscriptions: 5,
-        max_memory: 350_000,
-        ..SubscriptionConfig::default()
-    };
+    let mut config = SubscriptionConfig::default();
+    config.max_channels = 2;
+    config.max_subscriptions = 5;
+    config.max_memory = 350_000;
     let client = WoopsaClient::new(start(root, config).await).unwrap();
     let mut channel = SubscriptionChannel::create(&client, i64::MAX)
         .await
@@ -369,11 +371,11 @@ async fn other_websites_cannot_operate_the_machine() {
 
     // behind a proxy that forwards the host, with or without the default port
     for (origin, host, expected) in [
-        ("https://plant.example", "plant.example", 200),
-        ("https://plant.example", "plant.example:443", 200),
-        ("http://plant.example", "plant.example:80", 200),
-        ("https://plant.example", "plant.example:80", 400),
-        ("https://plant.example:8443", "plant.example", 400),
+        ("https://plant.local", "plant.local", 200),
+        ("https://plant.local", "plant.local:443", 200),
+        ("http://plant.local", "plant.local:80", 200),
+        ("https://plant.local", "plant.local:80", 400),
+        ("https://plant.local:8443", "plant.local", 400),
     ] {
         let request = reqwest::Client::new()
             .post(format!("{base}/write/Level"))
@@ -499,10 +501,8 @@ async fn an_endless_reconnect_timeout_does_not_panic() {
     let channel = SubscriptionChannel::create(&client, 5).await.unwrap();
     let mut channel = channel.with_reconnect_timeout(Duration::MAX);
     assert!(channel.wait_notifications().await.unwrap().is_empty());
-    let config = SubscriptionConfig {
-        wait_notification_timeout: Duration::MAX,
-        ..SubscriptionConfig::default()
-    };
+    let mut config = SubscriptionConfig::default();
+    config.wait_notification_timeout = Duration::MAX;
     let base = start(WoopsaObject::root(), config).await;
     let client = WoopsaClient::new(&base).unwrap();
     let channel = SubscriptionChannel::create(&client.with_request_timeout(200 * MS), 5).await;
@@ -1150,12 +1150,10 @@ async fn a_hanging_property_does_not_use_up_every_new_channel() {
     };
     root.add_property_readonly("Hanging", Type::Integer, Box::new(hanging));
     root.add_property_const("Alarm", 2i64.into());
-    let config = SubscriptionConfig {
-        channel_lifetime: 400 * MS,
-        channel_lifetime_check_interval: 20 * MS,
-        wait_notification_timeout: 100 * MS,
-        ..SubscriptionConfig::default()
-    };
+    let mut config = SubscriptionConfig::default();
+    config.channel_lifetime = 400 * MS;
+    config.channel_lifetime_check_interval = 20 * MS;
+    config.wait_notification_timeout = 100 * MS;
     let client = WoopsaClient::new(start(root, config).await).unwrap();
     let client = client.with_request_timeout(800 * MS);
     let mut channel = SubscriptionChannel::create(&client, 5).await.unwrap();

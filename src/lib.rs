@@ -10,6 +10,9 @@
 //! ## Feature flags
 //! - `server` — axum-based WOOPSA server
 //! - `client` — reqwest-based async WOOPSA client
+//! - `tls` — HTTPS for the server, implies `server`
+//! - `machinery` — machines as in the OPC UA companion specifications: jobs,
+//!   process values, energy, results
 //! - default: protocol core only (types, values, paths, links, JSON)
 //!
 //! ## Exposing your own struct — without inheritance
@@ -83,6 +86,9 @@
 //! # }
 //! ```
 
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
 pub mod error;
 pub mod link;
 pub mod node;
@@ -90,8 +96,11 @@ pub mod object;
 pub mod path;
 pub mod value;
 
-#[cfg(any(feature = "server", feature = "client"))]
-pub mod meta;
+#[cfg(feature = "server")]
+mod meta;
+
+#[cfg(feature = "machinery")]
+pub mod machinery;
 
 #[cfg(feature = "server")]
 pub mod server;
@@ -104,3 +113,8 @@ pub use link::WoopsaLink;
 pub use node::{ArgumentInfo, MethodMeta, PropertyMeta, WoopsaNode};
 pub use object::{MethodHandler, WoopsaObject};
 pub use value::{WoopsaValue, WoopsaValueType};
+
+/// Compiles the example of the document.
+#[cfg(all(doctest, feature = "server"))]
+#[doc = include_str!("../docs/LIMITS.md")]
+struct Limits;

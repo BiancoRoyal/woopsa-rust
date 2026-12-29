@@ -6,36 +6,38 @@
 //! [`AuthConfig`] adds HTTP Basic authentication, `serve_tls` (feature `tls`)
 //! HTTPS.
 
-pub mod auth;
+mod auth;
 mod connection;
-pub mod multirequest;
-pub mod resolver;
-pub mod routes;
+mod limits;
+mod multirequest;
+mod resolver;
+mod routes;
 mod sampling;
-pub mod subscription;
+mod subscription;
 #[cfg(feature = "tls")]
 mod tls;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use axum::Router;
+use resolver::{Resolved, resolve};
 
 use crate::error::WoopsaError;
 use crate::node::{MethodMeta, PropertyMeta, WoopsaNode};
 use crate::object::WoopsaObject;
 use crate::value::WoopsaValue;
 
+/// The version of axum whose [`Router`] this module uses.
+pub use axum;
+
 pub use auth::AuthConfig;
-pub use resolver::{Resolved, resolve};
+pub use limits::ServerLimits;
 pub use routes::{WoopsaServerState, allow_origins};
-pub use subscription::{
-    SubscriptionConfig, SubscriptionService, build as build_subscription_service,
-};
+pub use subscription::{SubscriptionConfig, SubscriptionService};
 
 #[cfg(feature = "tls")]
-pub use tls::{generate_self_signed_cert, serve_tls};
+pub use tls::{generate_self_signed_cert, serve_tls, serve_tls_with};
 
 /// Default route prefix (C# `DefaultServerPrefix` is "/woopsa/").
 pub const DEFAULT_SERVER_PREFIX: &str = "/woopsa";
@@ -43,8 +45,7 @@ pub const DEFAULT_SERVER_PREFIX: &str = "/woopsa";
 pub const DEFAULT_PORT: u16 = 8080;
 
 /// Wrap the property resolver for the subscription service.
-#[must_use]
-pub fn make_resolver(root: &Arc<dyn WoopsaNode>) -> subscription::PropertyResolver {
+fn make_resolver(root: &Arc<dyn WoopsaNode>) -> subscription::PropertyResolver {
     let root = Arc::clone(root);
     Arc::new(move |path: &str| match resolve(&root, path) {
         Ok(Resolved::Property { node, property }) => Some((node, property.to_string())),
@@ -158,41 +159,78 @@ pub fn build_router(
     (state, router)
 }
 
-/// Convenience: build the router and serve it on `addr` (async).
-pub async fn serve(
-    user_root: WoopsaObject,
-    addr: std::net::SocketAddr,
-) -> Result<(), Box<dyn std::error::Error>> {
+/// Convenience: build the router with both extensions and serve it on `addr`
+/// over plain HTTP, see [`serve_http`].
+pub async fn serve(user_root: WoopsaObject, addr: std::net::SocketAddr) -> std::io::Result<()> {
     let (_state, router) = build_router(user_root, SubscriptionConfig::default(), true, true);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    serve_http(listener, router).await?;
-    Ok(())
+    serve_http(listener, router).await
 }
 
 /// Serve `router` over plain HTTP on `listener`.
 ///
 /// Unlike `axum::serve` it closes connections on which no complete request
 /// header arrives within 30 seconds, or whose client reads nothing for 60
-/// seconds, so stalled clients cannot pile up. Speaks HTTP/1.1.
+/// seconds, so stalled clients cannot pile up; [`ServerLimits`] lists all limits
+/// and [`serve_http_with`] changes them. Speaks HTTP/1.1.
+///
+/// To stop the server, drop the future or abort its task. That also closes the
+/// connections that are open, so no client can operate the machine any more;
+/// only a getter, setter or method that is already running is completed.
+///
+/// ```no_run
+/// # async fn go(listener: tokio::net::TcpListener, router: axum::Router) -> std::io::Result<()> {
+/// tokio::select! {
+///     result = woopsa::server::serve_http(listener, router) => result,
+///     _ = tokio::signal::ctrl_c() => Ok(()),
+/// }
+/// # }
+/// ```
 pub async fn serve_http(listener: tokio::net::TcpListener, router: Router) -> std::io::Result<()> {
-    with_limits(axum_server::from_tcp(listener.into_std()?)?.acceptor(connection::Acceptor))
-        .serve(router.into_make_service())
-        .await
+    serve_http_with(listener, router, &ServerLimits::default()).await
 }
 
-/// How long a client may take to send the header of its next request.
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// [`serve_http`] with other limits.
+pub async fn serve_http_with(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    limits: &ServerLimits,
+) -> std::io::Result<()> {
+    let acceptor = connection::Acceptor::new(limits);
+    let server = axum_server::from_tcp(listener.into_std()?)?.acceptor(acceptor);
+    let (server, _stop) = with_limits(server, limits);
+    let router = routes::with_limits(router, limits);
+    server.serve(router.into_make_service()).await
+}
+
+/// Closes all connections of a server when it is dropped. They have tasks of
+/// their own, which would otherwise outlive the server.
+struct StopOnDrop(axum_server::Control);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+/// Longer times are as good as "never", and would overflow the clock of hyper.
+const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(10 * 365 * 24 * 3600);
 
 fn with_limits<Address: axum_server::Address, Acceptor>(
     mut server: axum_server::Server<Address, Acceptor>,
-) -> axum_server::Server<Address, Acceptor> {
+    limits: &ServerLimits,
+) -> (axum_server::Server<Address, Acceptor>, StopOnDrop) {
+    let control = axum_server::Control::new();
+    let header_timeout = limits.header_timeout.min(MAX_TIME);
     server
         .http_builder()
         .http1()
-        .header_read_timeout(HEADER_READ_TIMEOUT);
+        .header_read_timeout(header_timeout);
     // With HTTP/2 a single connection could hold a hundred unread answers
     // without ever stalling, which `Connection` could not notice.
-    server
+    let server = server
         .http1_only()
-        .first_request_timeout(HEADER_READ_TIMEOUT)
+        .first_request_timeout(header_timeout)
+        .handle(axum_server::Handle::with_control(control.clone()));
+    (server, StopOnDrop(control))
 }

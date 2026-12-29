@@ -62,15 +62,6 @@ impl WoopsaLink {
     }
 }
 
-/// Encode a link from parts into its textual form.
-#[must_use]
-pub fn encode(server_url: Option<&str>, path: &str) -> String {
-    match server_url {
-        Some(url) => format!("{url}{LINK_SEPARATOR}{path}"),
-        None => path.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,11 +78,6 @@ mod tests {
         assert_eq!(l.path, "tunnel2/luftung");
 
         assert!(WoopsaLink::parse("#foo").is_err());
-    }
-
-    #[test]
-    fn encode_helper() {
-        assert_eq!(encode(None, "/A/B"), "/A/B");
-        assert_eq!(encode(Some("http://x/woopsa"), "/A"), "http://x/woopsa#/A");
+        assert_eq!(WoopsaLink::local("/A/B").to_text(), "/A/B");
     }
 }

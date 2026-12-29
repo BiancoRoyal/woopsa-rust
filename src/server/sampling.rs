@@ -171,8 +171,13 @@ impl Sampler {
             }
             None => insert(Action::SampleAndPublish, publish),
         }
+        self.keep_running(runtime);
+    }
+
+    /// The task ends with the runtime on which it was started; then it goes on
+    /// with this one.
+    pub(super) fn keep_running(&self, runtime: &tokio::runtime::Handle) {
         let mut task = self.task.lock().unwrap();
-        // It ends with the runtime on which it was started.
         if task.as_ref().is_none_or(AbortHandle::is_finished) {
             let timetable = Arc::clone(&self.timetable);
             *task = Some(runtime.spawn(run(timetable)).abort_handle());
@@ -193,10 +198,10 @@ async fn run(timetable: Arc<Timetable>) {
         let (due, next) = timetable.take_due(Instant::now());
         let (slow, fast): (Vec<_>, Vec<_>) = due.into_iter().partition(|entry| entry.slow);
         for entry in slow {
-            tokio::spawn(read_slow(Arc::clone(&timetable), entry));
+            tokio::spawn(read_slow(Batch::new(&timetable, [entry].into())));
         }
         if !fast.is_empty() {
-            tokio::spawn(read_batch(Arc::clone(&timetable), fast.into()));
+            tokio::spawn(read_batch(Batch::new(&timetable, fast.into())));
         }
         tokio::time::sleep(TICK).await;
         let changed = timetable.changed.notified();
@@ -209,43 +214,62 @@ async fn run(timetable: Arc<Timetable>) {
     }
 }
 
-async fn read_slow(timetable: Arc<Timetable>, entry: Entry) {
+/// Entries that are due. Those that are not read, because the runtime ends, go
+/// back to the timetable for the next one.
+struct Batch {
+    timetable: Arc<Timetable>,
+    entries: Mutex<VecDeque<Entry>>,
+}
+
+impl Batch {
+    fn new(timetable: &Arc<Timetable>, entries: VecDeque<Entry>) -> Arc<Self> {
+        Arc::new(Batch {
+            timetable: Arc::clone(timetable),
+            entries: Mutex::new(entries),
+        })
+    }
+
+    fn next(&self) -> Option<Entry> {
+        self.entries.lock().unwrap().pop_front()
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        while let Some(entry) = self.next() {
+            self.timetable.insert(entry);
+        }
+    }
+}
+
+async fn read_slow(batch: Arc<Batch>) {
+    let timetable = Arc::clone(&batch.timetable);
     let _slow = timetable.slow_threads.acquire().await;
-    let reading = start_reading(&timetable, Arc::new(Mutex::new([entry].into()))).await;
+    let reading = start_reading(batch).await;
     let _ = reading.await;
 }
 
-async fn read_batch(timetable: Arc<Timetable>, batch: VecDeque<Entry>) {
-    let batch = Arc::new(Mutex::new(batch));
+async fn read_batch(batch: Arc<Batch>) {
     loop {
-        let reading = start_reading(&timetable, Arc::clone(&batch)).await;
+        let reading = start_reading(Arc::clone(&batch)).await;
         if matches!(tokio::time::timeout(TAKEOVER, reading).await, Ok(Ok(()))) {
             return;
         }
         // That thread is stuck with one entry, or a destructor panicked; leave
         // the others to a new one.
-        if batch.lock().unwrap().is_empty() {
+        if batch.entries.lock().unwrap().is_empty() {
             return;
         }
     }
 }
 
-async fn start_reading(
-    timetable: &Arc<Timetable>,
-    batch: Arc<Mutex<VecDeque<Entry>>>,
-) -> tokio::task::JoinHandle<()> {
-    let thread = Arc::clone(&timetable.threads).acquire_owned().await;
-    let timetable = Arc::clone(timetable);
+async fn start_reading(batch: Arc<Batch>) -> tokio::task::JoinHandle<()> {
+    let thread = Arc::clone(&batch.timetable.threads).acquire_owned().await;
     tokio::task::spawn_blocking(move || {
         let _thread = thread;
-        loop {
-            // Not `while let`: that would keep the lock during the reading.
-            let next = batch.lock().unwrap().pop_front();
-            let Some(mut entry) = next else {
-                return;
-            };
+        while let Some(mut entry) = batch.next() {
             if entry.run() {
-                timetable.insert(entry);
+                batch.timetable.insert(entry);
             }
         }
     })

@@ -34,9 +34,10 @@ fn root() -> WoopsaObject {
 async fn spawn() -> String {
     let (_state, router) = build_router(
         root(),
-        SubscriptionConfig {
-            wait_notification_timeout: Duration::from_millis(300),
-            ..SubscriptionConfig::default()
+        {
+            let mut config = SubscriptionConfig::default();
+            config.wait_notification_timeout = Duration::from_millis(300);
+            config
         },
         true,
         true,

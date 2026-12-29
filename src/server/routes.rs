@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -29,8 +29,10 @@ use serde_json::{Value, json};
 use crate::error::WoopsaError;
 use crate::node::WoopsaNode;
 use crate::path::path_segments;
+use crate::server::ServerLimits;
+use crate::server::auth::Authenticated;
 use crate::server::multirequest::{
-    bind_arguments, guarded_blocking, handle_invoke, handle_meta, handle_read, handle_write,
+    Source, bind_arguments, guarded_blocking, handle_invoke, handle_meta, handle_read, handle_write,
 };
 use crate::server::resolver::{Resolved, resolve};
 use crate::server::subscription::{self, SubscriptionService};
@@ -117,8 +119,9 @@ pub(super) fn error_response(error: WoopsaError) -> Response {
             _ => '?',
         })
         .collect();
+    let status = StatusCode::from_u16(error.http_status());
     let mut response = (
-        error.http_status(),
+        status.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         [(header::CACHE_CONTROL, NO_CACHE)],
         axum::Json(error.to_json()),
     )
@@ -170,6 +173,11 @@ struct AllowedOrigins(Arc<[String]>);
 ///
 /// Behind a reverse proxy, either let it forward the original `Host` header or
 /// list the public address here; otherwise the server's own pages look foreign.
+///
+/// Without [`AuthConfig`](super::AuthConfig), pages of the server itself must be
+/// listed as well if its name is a public one, such as `plant.example.com`. The
+/// owner of any other public name can let it point to the server (DNS
+/// rebinding), and to a browser its website then is one of the server.
 pub fn allow_origins<S: Into<String>>(
     router: Router,
     origins: impl IntoIterator<Item = S>,
@@ -201,11 +209,30 @@ fn is_foreign_website(request: &Request) -> bool {
         let host = host.map(|host| host.strip_suffix(port).unwrap_or(host));
         host.is_some_and(|host| host.eq_ignore_ascii_case(authority))
     });
+    let own = own
+        && (request.extensions().get::<Authenticated>().is_some()
+            || host.is_some_and(is_private_name));
     let allowed = request
         .extensions()
         .get::<AllowedOrigins>()
         .is_some_and(|allowed| allowed.0.iter().any(|o| o.eq_ignore_ascii_case(origin)));
     !own && !allowed
+}
+
+/// Whether nobody on the internet can own `host` (with or without a port): an
+/// address, a name without a domain, or one of a domain reserved for local use.
+fn is_private_name(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name.starts_with('[')
+        || name.parse::<std::net::Ipv4Addr>().is_ok()
+        || !name.contains('.')
+        || [".localhost", ".local", ".internal", ".home.arpa"]
+            .iter()
+            .any(|domain| name.ends_with(domain))
 }
 
 /// Form fields of the request; unreadable bodies yield a Woopsa error.
@@ -218,10 +245,13 @@ impl<S: Send + Sync> FromRequest<S> for Form {
         if is_foreign_website(&request) {
             discard_request(request).await;
             return Err(error_response(WoopsaError::invalid_operation(
-                "Requests from other websites are not allowed",
+                "Requests from other websites are not allowed; the server can allow them with \
+                 allow_origins",
             )));
         }
-        read_body(request.into_limited_body())
+        let timeout = request.extensions().get::<BodyTimeout>();
+        let timeout = timeout.map_or(ServerLimits::default().body_timeout, |timeout| timeout.0);
+        read_body(request.into_limited_body(), timeout)
             .await
             .map(|body| Form(parse_form(&body)))
             .map_err(error_response)
@@ -232,10 +262,18 @@ impl<S: Send + Sync> FromRequest<S> for Form {
 const MAX_DISCARD_TIME: Duration = Duration::from_secs(10);
 
 /// How long a client may take to send the body of a request.
-const MAX_BODY_TIME: Duration = Duration::from_secs(60);
+#[derive(Clone, Copy)]
+struct BodyTimeout(Duration);
 
-async fn read_body(body: Body) -> Result<Vec<u8>, WoopsaError> {
-    tokio::time::timeout(MAX_BODY_TIME, collect_body(body))
+/// Applies those limits that concern a request.
+pub(super) fn with_limits(router: Router, limits: &ServerLimits) -> Router {
+    router
+        .layer(DefaultBodyLimit::max(limits.max_request_size))
+        .layer(axum::Extension(BodyTimeout(limits.body_timeout)))
+}
+
+async fn read_body(body: Body, timeout: Duration) -> Result<Vec<u8>, WoopsaError> {
+    tokio::time::timeout(timeout, collect_body(body))
         .await
         .unwrap_or_else(|_| {
             Err(WoopsaError::invalid_operation(
@@ -327,7 +365,9 @@ async fn write_route(
 ) -> Response {
     // The C# client sends `Value`, the JavaScript client `value`.
     let value = form.remove("value").or_else(|| form.remove("Value"));
-    verb_response(guarded_blocking(move || handle_write(&state.root, &path, value)).await)
+    verb_response(
+        guarded_blocking(move || handle_write(&state.root, &path, value, Source::Form)).await,
+    )
 }
 
 /// `POST /{prefix}/invoke/{path}` — invoke a method with named form arguments.
@@ -340,7 +380,9 @@ async fn invoke_route(
     if state.is_wait_notification(&path) {
         return verb_response(wait_notification(&state, &path, &arguments).await);
     }
-    verb_response(guarded_blocking(move || handle_invoke(&state.root, &path, &arguments)).await)
+    verb_response(
+        guarded_blocking(move || handle_invoke(&state.root, &path, &arguments, Source::Form)).await,
+    )
 }
 
 async fn wait_notification(
@@ -354,7 +396,8 @@ async fn wait_notification(
     let meta = node
         .method_meta(method)
         .ok_or_else(|| WoopsaError::not_found(path))?;
-    let (channel, last) = subscription::wait_arguments(&bind_arguments(&meta, arguments)?)?;
+    let (channel, last) =
+        subscription::wait_arguments(&bind_arguments(&meta, arguments, Source::Form)?)?;
     let notifications = state.subscription.wait_notification(channel, last).await?;
     Ok(json!({ "Value": notifications, "Type": meta.return_type.as_str() }))
 }
@@ -381,9 +424,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_body_that_does_not_arrive_is_given_up() {
         let started = tokio::time::Instant::now();
-        let error = read_body(Body::new(Silent)).await.unwrap_err();
+        let error = read_body(Body::new(Silent), Duration::from_secs(60))
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("in time"), "{error}");
-        assert_eq!(started.elapsed().as_secs(), MAX_BODY_TIME.as_secs());
+        assert_eq!(started.elapsed().as_secs(), 60);
     }
 
     #[test]

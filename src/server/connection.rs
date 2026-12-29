@@ -9,9 +9,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::Sleep;
 
-/// How long a client may take to accept more of an answer. Not shorter: Linux
-/// notices progress only after a third of a buffer of up to 4 MB was sent.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+use super::ServerLimits;
+use super::limits::{Place, Places};
 
 /// How much is handed to the system at once. Windows accepts a single write of
 /// any size, so a client that reads nothing would go unnoticed.
@@ -23,6 +22,9 @@ pub(super) struct Connection<Stream> {
     stream: Stream,
     /// Runs while the client accepts nothing.
     stalled: Option<Pin<Box<Sleep>>>,
+    /// How long that may last.
+    timeout: Duration,
+    _place: Option<Place>,
 }
 
 impl<Stream> Connection<Stream> {
@@ -35,9 +37,10 @@ impl<Stream> Connection<Stream> {
             self.stalled = None;
             return result;
         }
+        let timeout = self.timeout;
         let stalled = self
             .stalled
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(WRITE_TIMEOUT)));
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
         ready!(stalled.as_mut().poll(context));
         Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
     }
@@ -90,9 +93,36 @@ impl<Stream: AsyncWrite + Unpin> AsyncWrite for Connection<Stream> {
     }
 }
 
-/// Turns accepted streams into [`Connection`]s.
+/// Turns accepted streams into [`Connection`]s, as long as there are places.
 #[derive(Clone)]
-pub(super) struct Acceptor;
+pub(super) struct Acceptor {
+    places: Places,
+    timeout: Duration,
+}
+
+impl Acceptor {
+    pub(super) fn new(limits: &ServerLimits) -> Self {
+        Acceptor {
+            places: Places::new(limits),
+            timeout: limits.write_timeout,
+        }
+    }
+
+    fn connection(&self, stream: TcpStream) -> io::Result<Connection<TcpStream>> {
+        let place = self.places.take(stream.peer_addr()?.ip());
+        if place.is_none() {
+            return Err(io::Error::other("Too many connections"));
+        }
+        // Answers are written at once; waiting for more would only delay them.
+        stream.set_nodelay(true)?;
+        Ok(Connection {
+            stream,
+            stalled: None,
+            timeout: self.timeout,
+            _place: place,
+        })
+    }
+}
 
 impl<S> axum_server::accept::Accept<TcpStream, S> for Acceptor {
     type Stream = Connection<TcpStream>;
@@ -100,11 +130,7 @@ impl<S> axum_server::accept::Accept<TcpStream, S> for Acceptor {
     type Future = std::future::Ready<io::Result<(Connection<TcpStream>, S)>>;
 
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
-        // Answers are written at once; waiting for more would only delay them.
-        let connection = stream.set_nodelay(true).map(|()| Connection {
-            stream,
-            stalled: None,
-        });
+        let connection = self.connection(stream);
         std::future::ready(connection.map(|connection| (connection, service)))
     }
 }
@@ -113,8 +139,17 @@ impl<S> axum_server::accept::Accept<TcpStream, S> for Acceptor {
 mod tests {
     use super::*;
     use crate::object::WoopsaObject;
-    use crate::server::{SubscriptionConfig, build_router, serve_http};
+    use crate::server::{SubscriptionConfig, build_router, serve_http_with};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
+    fn impatient() -> ServerLimits {
+        ServerLimits {
+            write_timeout: WRITE_TIMEOUT,
+            ..ServerLimits::default()
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_client_is_served_as_long_as_it_reads() {
@@ -122,6 +157,8 @@ mod tests {
         let mut connection = Connection {
             stream,
             stalled: None,
+            timeout: WRITE_TIMEOUT,
+            _place: None,
         };
         let writing = tokio::spawn(async move { connection.write_all(&[7; 200]).await });
         let mut buffer = [0; 10];
@@ -140,6 +177,8 @@ mod tests {
         let mut connection = Connection {
             stream,
             stalled: None,
+            timeout: WRITE_TIMEOUT,
+            _place: None,
         };
         let large = vec![7; WRITE_SIZE * 3];
         assert_eq!(connection.write(&large).await.unwrap(), WRITE_SIZE);
@@ -172,7 +211,7 @@ mod tests {
     async fn answers_nobody_reads_are_dropped() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(serve_http(listener, large_answer()));
+        tokio::spawn(async move { serve_http_with(listener, large_answer(), &impatient()).await });
         assert_dropped(reqwest::Client::new(), &base).await;
     }
 
@@ -180,17 +219,18 @@ mod tests {
     #[cfg(all(feature = "tls", feature = "client"))]
     #[tokio::test]
     async fn answers_nobody_reads_are_dropped_with_tls() {
-        use crate::server::{generate_self_signed_cert, serve_tls};
+        use crate::server::{generate_self_signed_cert, serve_tls_with};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("https://{}", listener.local_addr().unwrap());
         let (key, certificate) = generate_self_signed_cert(&["127.0.0.1"]).unwrap();
         let roots = reqwest::Certificate::from_pem_bundle(certificate.as_bytes()).unwrap();
         tokio::spawn(async move {
-            serve_tls(
+            serve_tls_with(
                 listener,
                 large_answer(),
                 key.as_bytes(),
                 certificate.as_bytes(),
+                &impatient(),
             )
             .await
         });
