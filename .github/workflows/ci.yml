@@ -59,6 +59,17 @@ jobs:
       - name: Exchange data with the C# and JavaScript originals
         run: interop/run.sh
 
+  machinery:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Compare the machines with OPC UA for Machinery
+        run: interop/machinery.sh
+
   audit:
     runs-on: ubuntu-latest
     env:

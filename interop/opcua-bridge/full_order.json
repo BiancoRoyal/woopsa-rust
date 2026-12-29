@@ -1,0 +1,296 @@
+{
+  "JobOrderID": "compared",
+  "Description": [
+    {
+      "Locale": "de",
+      "Text": "Prüfstück \"A\" & B + 100 %"
+    },
+    {
+      "Locale": "en",
+      "Text": "Sample\n\t日本 😀"
+    }
+  ],
+  "WorkMasterID": [
+    {
+      "ID": "Recipe",
+      "Description": {
+        "Text": "Recipe 1"
+      },
+      "Parameters": [
+        {
+          "ID": "Depth",
+          "Value": {
+            "UaType": 3,
+            "Value": 3
+          }
+        }
+      ]
+    }
+  ],
+  "StartTime": "2026-12-29T10:00:00Z",
+  "EndTime": "2026-12-29T10:00:00.0000001Z",
+  "Priority": -3,
+  "JobOrderParameters": [
+    {
+      "ID": "Speed",
+      "Value": {
+        "UaType": 11,
+        "Value": 0.30000000000000004
+      },
+      "Description": [
+        {
+          "Locale": "de",
+          "Text": "Prüfstück \"A\" & B + 100 %"
+        },
+        {
+          "Locale": "en",
+          "Text": "Sample\n\t日本 😀"
+        }
+      ],
+      "EngineeringUnits": {
+        "NamespaceUri": "http://www.opcfoundation.org/UA/units/un/cefact",
+        "UnitId": 4933453,
+        "DisplayName": {
+          "Text": "kg"
+        },
+        "Description": {
+          "Text": "kilogram"
+        }
+      },
+      "Subparameters": [
+        {
+          "ID": "Nested",
+          "Value": {
+            "UaType": 8,
+            "Value": [
+              "9223372036854775807",
+              "-9223372036854775808"
+            ]
+          },
+          "Subparameters": [
+            {
+              "ID": "Deep",
+              "Value": {
+                "UaType": 12,
+                "Value": [
+                  "a",
+                  ""
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "ID": "Mode",
+      "Value": {
+        "UaType": 6,
+        "Value": 2
+      }
+    },
+    {
+      "ID": "Big",
+      "Value": {
+        "UaType": 9,
+        "Value": "18446744073709551615"
+      }
+    },
+    {
+      "ID": "Limit",
+      "Value": {
+        "UaType": 11,
+        "Value": "Infinity"
+      }
+    },
+    {
+      "ID": "Flag",
+      "Value": {
+        "UaType": 1,
+        "Value": true
+      }
+    },
+    {
+      "ID": "When",
+      "Value": {
+        "UaType": 13,
+        "Value": "2026-01-31T12:00:00.1234567Z"
+      }
+    },
+    {
+      "ID": "Output",
+      "Value": {
+        "UaType": 22,
+        "Value": {
+          "UaTypeId": "nsu=http://opcfoundation.org/UA/Machinery/Jobs/;i=3012",
+          "ItemNumber": "I-1",
+          "OutputInfo": 6,
+          "LotNumber": "L-1",
+          "SerialNumber": ""
+        }
+      }
+    },
+    {
+      "ID": "Outputs",
+      "Value": {
+        "UaType": 22,
+        "Value": [
+          {
+            "UaTypeId": "nsu=http://opcfoundation.org/UA/Machinery/Jobs/;i=3012",
+            "ItemNumber": "I-1",
+            "OutputInfo": 6,
+            "LotNumber": "L-1",
+            "SerialNumber": ""
+          },
+          {
+            "UaTypeId": "nsu=http://opcfoundation.org/UA/Machinery/Jobs/;i=3012",
+            "ItemNumber": "I-1",
+            "OutputInfo": 6,
+            "LotNumber": "L-1",
+            "SerialNumber": ""
+          }
+        ]
+      }
+    },
+    {
+      "ID": "Nothing",
+      "Value": null
+    }
+  ],
+  "PersonnelRequirements": [
+    {
+      "ID": "P",
+      "Description": [
+        {
+          "Locale": "de",
+          "Text": "Prüfstück \"A\" & B + 100 %"
+        },
+        {
+          "Locale": "en",
+          "Text": "Sample\n\t日本 😀"
+        }
+      ],
+      "PersonnelUse": "Operator",
+      "Quantity": "1.50",
+      "EngineeringUnits": {
+        "NamespaceUri": "http://www.opcfoundation.org/UA/units/un/cefact",
+        "UnitId": 4933453,
+        "DisplayName": {
+          "Text": "kg"
+        },
+        "Description": {
+          "Text": "kilogram"
+        }
+      },
+      "Properties": [
+        {
+          "ID": "Colour",
+          "Value": {
+            "UaType": 12,
+            "Value": "red"
+          },
+          "Description": [
+            {
+              "Locale": "de",
+              "Text": "Prüfstück \"A\" & B + 100 %"
+            },
+            {
+              "Locale": "en",
+              "Text": "Sample\n\t日本 😀"
+            }
+          ],
+          "EngineeringUnits": {
+            "NamespaceUri": "http://www.opcfoundation.org/UA/units/un/cefact",
+            "UnitId": 4933453,
+            "DisplayName": {
+              "Text": "kg"
+            },
+            "Description": {
+              "Text": "kilogram"
+            }
+          },
+          "Subproperties": [
+            {
+              "ID": "Code",
+              "Value": {
+                "UaType": 4,
+                "Value": 7
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "EquipmentRequirements": [
+    {
+      "ID": "E",
+      "EquipmentUse": "Tool",
+      "Properties": [
+        {
+          "ID": "Colour",
+          "Value": {
+            "UaType": 12,
+            "Value": "red"
+          },
+          "Description": [
+            {
+              "Locale": "de",
+              "Text": "Prüfstück \"A\" & B + 100 %"
+            },
+            {
+              "Locale": "en",
+              "Text": "Sample\n\t日本 😀"
+            }
+          ],
+          "EngineeringUnits": {
+            "NamespaceUri": "http://www.opcfoundation.org/UA/units/un/cefact",
+            "UnitId": 4933453,
+            "DisplayName": {
+              "Text": "kg"
+            },
+            "Description": {
+              "Text": "kilogram"
+            }
+          },
+          "Subproperties": [
+            {
+              "ID": "Code",
+              "Value": {
+                "UaType": 4,
+                "Value": 7
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "PhysicalAssetRequirements": [
+    {
+      "ID": "A",
+      "PhysicalAssetUse": "Fixture"
+    }
+  ],
+  "MaterialRequirements": [
+    {
+      "MaterialClassID": "Steel",
+      "MaterialDefinitionID": "S235",
+      "MaterialLotID": "Lot",
+      "MaterialSublotID": "Sublot",
+      "MaterialUse": "Consumed",
+      "Quantity": "12.5",
+      "EngineeringUnits": {
+        "NamespaceUri": "http://www.opcfoundation.org/UA/units/un/cefact",
+        "UnitId": 4933453,
+        "DisplayName": {
+          "Text": "kg"
+        },
+        "Description": {
+          "Text": "kilogram"
+        }
+      },
+      "Properties": []
+    }
+  ]
+}

@@ -21,6 +21,25 @@ The originals come from their official packages, unmodified. One exception: the
 C# client cannot be given a certificate to trust, so for HTTPS the program
 replaces its private `HttpClient`; the protocol code stays original.
 
+## Machines
+
+```sh
+interop/machinery.sh
+```
+
+compares the feature `machinery` with a real OPC UA server, see
+[COMPATIBILITY.md](COMPATIBILITY.md#compared-with-opc-ua). It needs cargo with
+the current stable Rust, the .NET 10 SDK and curl.
+
+| Part | What it is |
+|---|---|
+| `examples/machinery_server.rs` | a press as WOOPSA server |
+| `interop/opcua-machinery-server` | the same press as OPC UA server, made with the official .NET packages |
+| `interop/opcua-bridge` | provides the machines of an OPC UA server as WOOPSA machines; `compare` and `restart` are the checks |
+
+The bridge uses neither encryption nor users for OPC UA, so it is for tests and
+trusted networks only.
+
 ## Single parts
 
 All Rust programs and the C# client read `WOOPSA_USER`, `WOOPSA_PASS` and, for

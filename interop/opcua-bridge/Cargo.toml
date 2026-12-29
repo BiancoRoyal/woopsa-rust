@@ -1,0 +1,17 @@
+[package]
+name = "opcua-bridge"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Provides the machines of an OPC UA server as WOOPSA machines"
+default-run = "opcua-bridge"
+
+# Apart from woopsa, because async-opcua needs the latest Rust.
+[workspace]
+
+[dependencies]
+jiff = "0.2"
+opcua = { package = "async-opcua", version = "0.20.1", default-features = false, features = ["client"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+woopsa = { path = "../..", features = ["server", "client", "machinery"] }

@@ -14,3 +14,4 @@ coverage/
 /interop/**/bin/
 /interop/**/obj/
 /interop/**/node_modules/
+/interop/**/target/

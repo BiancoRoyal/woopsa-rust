@@ -47,4 +47,5 @@ See [docs/ROADMAP-v1.2.x.md](docs/ROADMAP-v1.2.x.md) for the full plan.
 - [x] 1.2.1: feature `machinery`: ISA-95 job orders and responses, process
       values, energy and results as in OPC UA for Machinery, with the examples
       `machinery_server` and `machinery_client`
-- [ ] 1.2.1: compare it with a real OPC UA server through a bridge
+- [x] 1.2.1: compare it with a real OPC UA server through a bridge
+      (`interop/machinery.sh`)
