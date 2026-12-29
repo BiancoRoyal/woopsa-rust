@@ -37,6 +37,16 @@ jobs:
       - name: Test (all features)
         run: cargo test --all-features --no-fail-fast
 
+  soak:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Everything at once for a minute
+        run: cargo test --release --all-features --test soak -- --nocapture
+        env:
+          WOOPSA_SOAK_SECONDS: 60
+
   msrv:
     runs-on: ubuntu-latest
     steps:

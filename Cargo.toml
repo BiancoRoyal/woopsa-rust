@@ -131,3 +131,8 @@ required-features = ["server", "client", "machinery"]
 name = "malformed_input"
 path = "tests/malformed_input.rs"
 required-features = ["server", "machinery"]
+
+[[test]]
+name = "soak"
+path = "tests/soak.rs"
+required-features = ["server", "client", "machinery"]

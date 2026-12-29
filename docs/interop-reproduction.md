@@ -69,3 +69,14 @@ sends requests that are damaged at random: bytes of the whole request, form
 fields, and parts of job orders and filters. The server has to answer each one
 correctly or close the connection, and go on working. The same seed sends the
 same requests.
+
+## Soak test
+
+```sh
+WOOPSA_SOAK_SECONDS=3600 cargo test --release --all-features --test soak -- --nocapture
+```
+
+500 subscriptions, half of them over connections that break every 3 seconds,
+clients that disappear, calls, and a machine that works, all at once. Every
+value has to arrive exactly once, and memory, tasks and processor time must not
+grow. CI runs it for a minute.
