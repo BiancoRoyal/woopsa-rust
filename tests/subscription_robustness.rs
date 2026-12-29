@@ -293,7 +293,8 @@ async fn panicking_getter_does_not_take_the_service_down() {
     let (status, _) = server.register(ch, "Device/Level", "0.01", "0.01").await;
     assert_eq!(status, 200);
     let (status, body) = server.wait(ch, 0).await;
-    assert_eq!((status, ids(&body).len()), (200, 1));
+    // One of them tells that there is no value.
+    assert_eq!((status, ids(&body).len()), (200, 2));
 }
 
 /// Single-threaded runtime: a blocking wait on the worker stalls everything.

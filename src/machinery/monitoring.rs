@@ -1,6 +1,7 @@
 //! Identification, state, process values and energy.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use jiff::Timestamp;
 
@@ -16,6 +17,9 @@ use crate::value::{WoopsaValue, WoopsaValueType};
 /// While there is none, clients that read it get an error.
 #[derive(Debug, Default)]
 pub struct Current<T>(Mutex<Option<T>>);
+
+/// How a server tells that a value is not known. Clients rely on it.
+pub(super) const NO_VALUE: &str = "There is no current value";
 
 impl<T: Copy> Current<T> {
     /// A known value.
@@ -36,7 +40,7 @@ impl<T: Copy> Current<T> {
     }
 
     fn read(&self) -> Result<T, WoopsaError> {
-        (self.get()).ok_or_else(|| WoopsaError::other("There is no current value"))
+        (self.get()).ok_or_else(|| WoopsaError::other(NO_VALUE))
     }
 }
 
@@ -309,12 +313,49 @@ impl ProcessValueStatus {
 
 type SetpointWriter = Box<dyn Fn(f64) -> Result<f64, WoopsaError> + Send + Sync>;
 
+/// Lets one client after the other change something.
+#[derive(Default)]
+struct Turn {
+    busy: Mutex<bool>,
+    free: Condvar,
+}
+
+impl Turn {
+    /// Not for ever: if the device hangs, the setpoints of clients that have
+    /// given up long ago would pile up and all be applied later.
+    const PATIENCE: Duration = Duration::from_secs(5);
+
+    fn wait(&self) -> Result<TurnGuard<'_>, WoopsaError> {
+        let busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut busy, _) = (self.free)
+            .wait_timeout_while(busy, Self::PATIENCE, |busy| *busy)
+            .unwrap_or_else(PoisonError::into_inner);
+        if *busy {
+            return Err(WoopsaError::other(
+                "Not executed: the machine is still busy with another setpoint",
+            ));
+        }
+        *busy = true;
+        Ok(TurnGuard(self))
+    }
+}
+
+struct TurnGuard<'a>(&'a Turn);
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        *(self.0.busy.lock()).unwrap_or_else(PoisonError::into_inner) = false;
+        self.0.free.notify_one();
+    }
+}
+
 struct Setpoint {
     value: Current<f64>,
     deviations: Limits,
     in_percent: bool,
     /// If clients can change it: what the machine does then.
     writer: Option<SetpointWriter>,
+    writing: Turn,
 }
 
 impl std::fmt::Debug for Setpoint {
@@ -400,6 +441,7 @@ impl ProcessValue {
             deviations: Limits::default(),
             in_percent: false,
             writer: None,
+            writing: Turn::default(),
         });
         Ok(self)
     }
@@ -431,7 +473,8 @@ impl ProcessValue {
 
     /// Lets clients change the setpoint within the range, if the machine
     /// agrees: `writer` passes the new one on and returns what was applied, or
-    /// an error. It may block.
+    /// an error. It may block, but others are refused after 5 seconds then: it is
+    /// never called twice at the same time.
     pub fn with_setpoint_writer(
         mut self,
         writer: impl Fn(f64) -> Result<f64, WoopsaError> + Send + Sync + 'static,
@@ -564,7 +607,7 @@ impl ProcessValue {
         let source = Arc::clone(self);
         let read = move || {
             let setpoint = source.setpoint();
-            setpoint.ok_or_else(|| WoopsaError::other("There is no current value"))
+            setpoint.ok_or_else(|| WoopsaError::other(NO_VALUE))
         };
         let range = Some(self.range.clone());
         let mut node = variable("ProcessValueSetpoint", read.clone(), &self.unit, range);
@@ -582,7 +625,11 @@ impl ProcessValue {
                             writer.range.low, writer.range.high
                         )));
                     }
-                    let write = writer.setpoint.as_ref().and_then(|s| s.writer.as_ref());
+                    let setpoint = writer.setpoint.as_ref();
+                    // Otherwise the one that the machine took last might not be
+                    // the one that is published last.
+                    let _turn = setpoint.map(|s| s.writing.wait()).transpose()?;
+                    let write = setpoint.and_then(|s| s.writer.as_ref());
                     let applied = write.map_or(Ok(number), |write| write(number))?;
                     writer.set_setpoint(applied)?;
                     Ok(applied.into())

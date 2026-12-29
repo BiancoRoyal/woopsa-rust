@@ -16,12 +16,16 @@
 //! fail with `WoopsaNotificationsLostException` until the client acknowledges the
 //! loss with `LastNotificationId = 0`.
 //!
+//! When the reading of a property fails or panics, its value is `Null`: a
+//! subscriber would otherwise take the last one for current, for example of a
+//! broken sensor. A getter that hangs reports nothing.
+//!
 //! The readings of a subscription end as soon as it is dropped (unregistered,
 //! channel expired, service dropped); see `sampling` for their timing.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -32,6 +36,7 @@ use crate::link::WoopsaLink;
 use crate::meta::value_result;
 use crate::node::{ArgumentInfo, WoopsaNode};
 use crate::object::WoopsaObject;
+use crate::server::multirequest::{MAX_READ_DEPTH, check_depth};
 use crate::server::sampling::{Sampled, Sampler};
 use crate::value::{WoopsaValue, WoopsaValueType};
 
@@ -183,7 +188,7 @@ fn encoded_length(byte: u8) -> usize {
 
 struct Subscription {
     /// Last sampled value — only changed values are notified (C# `IsSameValue`).
-    last_value: Option<Arc<KeptValue>>,
+    last_value: Arc<KeptValue>,
     /// Sampled values waiting for the next publish tick.
     pending: VecDeque<Arc<KeptValue>>,
     /// Whether this subscription runs in last-published-value-only mode.
@@ -330,6 +335,10 @@ struct Shared {
 }
 
 impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn keep(&self, value: WoopsaValue, channel: &Arc<Budget>) -> Option<Arc<KeptValue>> {
         let budgets = [Arc::clone(channel), Arc::clone(&self.memory)];
         KeptValue::new(stamped(value), budgets)
@@ -342,8 +351,8 @@ pub struct SubscriptionService {
     config: SubscriptionConfig,
     resolver: PropertyResolver,
     sampler: Sampler,
-    /// Whether the periodic channel cleanup task has been started.
-    sweeper_started: AtomicBool,
+    /// The periodic cleanup of channels.
+    sweeper: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 /// Build the service and its WOOPSA object with all four methods wired.
@@ -363,7 +372,7 @@ pub fn build(
         config,
         resolver,
         sampler: Sampler::default(),
-        sweeper_started: AtomicBool::new(false),
+        sweeper: Mutex::default(),
     });
 
     let mut object = WoopsaObject::new(SERVICE_NAME);
@@ -507,8 +516,8 @@ fn arg_duration(args: &HashMap<String, WoopsaValue>, name: &str) -> Result<Durat
 impl SubscriptionService {
     /// CreateSubscriptionChannel(NotificationQueueSize) → Integer.
     pub fn create_channel(&self, notification_queue_size: i64) -> Result<i64, WoopsaError> {
-        self.start_sweeper();
-        let mut inner = self.shared.inner.lock().unwrap();
+        self.keep_running();
+        let mut inner = self.shared.lock();
         if inner.channels.len() >= self.config.max_channels {
             return Err(WoopsaError::other("Too many subscription channels"));
         }
@@ -571,18 +580,17 @@ impl SubscriptionService {
         };
 
         let memory = {
-            let mut inner = self.shared.inner.lock().unwrap();
+            let mut inner = self.shared.lock();
             Arc::clone(&used_channel(&mut inner, channel_id)?.memory)
         };
         // User code runs outside the lock: it may be slow or panic.
-        let initial = match read_guarded(&*node, &property) {
-            Some(value) => Some(self.shared.keep(value, &memory).ok_or_else(|| {
-                WoopsaError::other("The memory for subscribed values is used up")
-            })?),
-            None => None,
-        };
+        let initial = read_guarded(&*node, &property);
+        let initial = self
+            .shared
+            .keep(initial, &memory)
+            .ok_or_else(|| WoopsaError::other("The memory for subscribed values is used up"))?;
 
-        let mut inner = self.shared.inner.lock().unwrap();
+        let mut inner = self.shared.lock();
         if !inner.channels.contains_key(&channel_id) {
             return Err(invalid_channel(channel_id));
         }
@@ -609,7 +617,7 @@ impl SubscriptionService {
                 id,
                 Subscription {
                     last_value: initial.clone(),
-                    pending: initial.into_iter().collect(),
+                    pending: [initial].into(),
                     last_published_only,
                     _property: property,
                 },
@@ -637,13 +645,15 @@ impl SubscriptionService {
 
     /// UnregisterSubscription(SubscriptionChannel, SubscriptionId) → Logical.
     pub fn unregister(&self, channel_id: i64, subscription_id: i64) -> Result<bool, WoopsaError> {
-        let mut inner = self.shared.inner.lock().unwrap();
+        let mut inner = self.shared.lock();
         let channel = used_channel(&mut inner, channel_id)?;
-        let found = channel.subscriptions.remove(&subscription_id).is_some();
+        let removed = channel.subscriptions.remove(&subscription_id);
         channel
             .queue
             .retain(|n| n.subscription_id != subscription_id);
-        Ok(found)
+        // It may own the last reference to a node, whose destructor is user code.
+        drop(inner);
+        Ok(removed.is_some())
     }
 
     /// `WaitNotification` for async callers: waits without occupying a thread.
@@ -659,8 +669,9 @@ impl SubscriptionService {
     ) -> Result<Value, WoopsaError> {
         let timeout = self.config.wait_notification_timeout.min(MAX_INTERVAL);
         let deadline = tokio::time::Instant::now() + timeout;
+        self.keep_running();
         let wakeup = {
-            let mut inner = self.shared.inner.lock().unwrap();
+            let mut inner = self.shared.lock();
             let channel = used_channel(&mut inner, channel_id)?;
             channel.acknowledge(last_notification_id)?;
             Arc::clone(&channel.wakeup)
@@ -670,7 +681,7 @@ impl SubscriptionService {
             // Created before looking at the queue: from here on, no wake-up is missed.
             let published = wakeup.notified();
             let batch = {
-                let mut inner = self.shared.inner.lock().unwrap();
+                let mut inner = self.shared.lock();
                 used_channel(&mut inner, channel_id)?.next_batch()?
             };
             if !batch.is_empty() || expired {
@@ -689,7 +700,7 @@ impl SubscriptionService {
         last_notification_id: i64,
     ) -> Result<Value, WoopsaError> {
         let batch = {
-            let mut inner = self.shared.inner.lock().unwrap();
+            let mut inner = self.shared.lock();
             let channel = used_channel(&mut inner, channel_id)?;
             channel.acknowledge(last_notification_id)?;
             channel.next_batch()?
@@ -703,13 +714,15 @@ impl SubscriptionService {
         sweep(&self.shared, self.config.channel_lifetime);
     }
 
-    /// Start the periodic cleanup on first use inside a runtime. Deferred from
-    /// `build`, which may legitimately run before the runtime exists.
-    fn start_sweeper(&self) {
+    /// Start the background tasks, now that there is a runtime, or again if the
+    /// runtime on which they were running has ended.
+    fn keep_running(&self) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        if self.sweeper_started.swap(true, Ordering::Relaxed) {
+        self.sampler.keep_running(&runtime);
+        let mut sweeper = (self.sweeper.lock()).unwrap_or_else(PoisonError::into_inner);
+        if sweeper.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
         let shared = Arc::downgrade(&self.shared);
@@ -718,25 +731,36 @@ impl SubscriptionService {
             .config
             .channel_lifetime_check_interval
             .clamp(MIN_INTERVAL, MAX_INTERVAL);
-        runtime.spawn(async move {
+        let task = runtime.spawn(async move {
             loop {
                 tokio::time::sleep(period).await;
                 let Some(shared) = shared.upgrade() else {
                     return;
                 };
-                sweep(&shared, lifetime);
+                // Destructors of nodes may block, or panic.
+                let _ = tokio::task::spawn_blocking(move || sweep(&shared, lifetime)).await;
             }
         });
+        *sweeper = Some(task.abort_handle());
     }
 }
 
 fn sweep(shared: &Shared, lifetime: Duration) {
-    let mut inner = shared.inner.lock().unwrap();
-    inner.channels.retain(|_, channel| {
+    let mut inner = shared.lock();
+    let expired = |channel: &Channel| {
         // A waiting client holds a second reference.
         let waiting = Arc::strong_count(&channel.wakeup) > 1;
-        waiting || channel.last_used.elapsed() < lifetime
-    });
+        !waiting && channel.last_used.elapsed() >= lifetime
+    };
+    let ids: Vec<i64> = (inner.channels.iter())
+        .filter_map(|(id, channel)| expired(channel).then_some(*id))
+        .collect();
+    let removed: Vec<_> = (ids.iter())
+        .filter_map(|id| inner.channels.remove(id))
+        .collect();
+    // Destructors of nodes are user code, so not with the lock held.
+    drop(inner);
+    drop(removed);
 }
 
 /// What a subscription watches, and for whom.
@@ -751,14 +775,14 @@ struct SampledProperty {
 impl Sampled for SampledProperty {
     fn sample(&self) {
         let value = read_guarded(&*self.node, &self.property);
-        if let (Some(value), Some(shared)) = (value, self.shared.upgrade()) {
+        if let Some(shared) = self.shared.upgrade() {
             remember(&shared, self, value);
         }
     }
 
     fn publish(&self) {
         if let Some(shared) = self.shared.upgrade() {
-            let mut inner = shared.inner.lock().unwrap();
+            let mut inner = shared.lock();
             publish_pending(&mut inner, self.channel_id, self.subscription_id);
         }
     }
@@ -773,28 +797,27 @@ fn stamped(value: WoopsaValue) -> WoopsaValue {
     }
 }
 
-/// Runs user code, so never call it with a lock held. A reading that fails or
-/// panics is skipped; it must not end the subscription.
-fn read_guarded(node: &dyn WoopsaNode, property: &str) -> Option<WoopsaValue> {
+/// Runs user code, so never call it with a lock held. The value is `Null` if
+/// the reading fails or panics, or if clients could not parse the value.
+fn read_guarded(node: &dyn WoopsaNode, property: &str) -> WoopsaValue {
     let read = || node.read_property(property);
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
-        .ok()?
-        .ok()
+    let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
+    let value = value.ok().and_then(Result::ok);
+    let readable = value.filter(|value| check_depth(value, MAX_READ_DEPTH).is_ok());
+    readable.unwrap_or_else(WoopsaValue::null)
 }
 
 /// Keep a sampled value for publishing if it changed.
 fn remember(shared: &Shared, target: &SampledProperty, value: WoopsaValue) {
-    let mut inner = shared.inner.lock().unwrap();
+    let mut inner = shared.lock();
     let Some(channel) = inner.channels.get_mut(&target.channel_id) else {
         return;
     };
     let Some(subscription) = channel.subscriptions.get_mut(&target.subscription_id) else {
         return;
     };
-    let unchanged = subscription.last_value.as_ref().is_some_and(|last| {
-        last.value.as_text() == value.as_text() && last.value.value_type() == value.value_type()
-    });
-    if unchanged {
+    let last = &subscription.last_value.value;
+    if last.as_text() == value.as_text() && last.value_type() == value.value_type() {
         return;
     }
     let Some(value) = shared.keep(value, &channel.memory) else {
@@ -802,7 +825,7 @@ fn remember(shared: &Shared, target: &SampledProperty, value: WoopsaValue) {
         channel.lose();
         return;
     };
-    subscription.last_value = Some(Arc::clone(&value));
+    subscription.last_value = Arc::clone(&value);
     if subscription.last_published_only {
         subscription.pending.clear();
     } else if subscription.pending.len() >= channel.capacity {
@@ -1018,7 +1041,7 @@ mod tests {
         let last = first[0]["Id"].as_i64().unwrap();
         // days of traffic on the other channel
         {
-            let mut inner = service.shared.inner.lock().unwrap();
+            let mut inner = service.shared.lock();
             let busy = inner.channels.get_mut(&busy).unwrap();
             busy.next_notification_id = MAX_NOTIFICATION_ID / 2 + 100;
         }
@@ -1073,7 +1096,7 @@ mod tests {
         let batch = service.poll_notifications(other, 0).unwrap();
         assert_eq!(batch.as_array().unwrap().len(), 1);
         // everything is given back
-        service.shared.inner.lock().unwrap().channels.clear();
+        service.shared.lock().channels.clear();
         assert_eq!(service.shared.memory.used.load(Ordering::SeqCst), 0);
     }
 

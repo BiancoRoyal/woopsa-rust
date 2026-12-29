@@ -3,7 +3,7 @@
 //! Mirrors the C# `WoopsaClient`/`WoopsaClientProtocol`: URL-based, four verbs
 //! plus subscription channel handling and a multi-request builder.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -26,6 +26,7 @@ pub struct WoopsaClient {
     /// Marked sensitive, so `Debug` does not print it.
     authorization: Option<HeaderValue>,
     root_certificates: Vec<reqwest::Certificate>,
+    use_proxy: bool,
 }
 
 /// Default time for a request, see [`WoopsaClient::with_request_timeout`].
@@ -42,17 +43,35 @@ const NO_ANSWER: &str = "No answer in time";
 /// Start of the error for a response above the limit.
 const TOO_LARGE: &str = "The response is larger than";
 
+/// Start of the error for a response that the JSON parser gives up.
+const TOO_NESTED: &str = "The response has too many levels";
+
+/// Longest text of an error from the server.
+const MAX_ERROR_LENGTH: usize = 1000;
+
+/// More subscriptions that nobody requested are not ended one by one.
+const MAX_ORPHANS: usize = 1000;
+
+/// A server that has nothing to tell is not asked again faster than this.
+const MIN_WAIT: Duration = Duration::from_millis(100);
+
 /// Shorter than the time after which servers close idle connections, so that
 /// no request is sent on a connection that is just being closed.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn http_client(roots: &[reqwest::Certificate]) -> Result<reqwest::Client, WoopsaError> {
+fn http_client(
+    roots: &[reqwest::Certificate],
+    use_proxy: bool,
+) -> Result<reqwest::Client, WoopsaError> {
     let mut builder = reqwest::Client::builder()
         .tls_backend_rustls()
         .connect_timeout(CONNECT_TIMEOUT)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         // A redirect could lead from HTTPS to HTTP and turns a write into a read.
         .redirect(reqwest::redirect::Policy::none());
+    if !use_proxy {
+        builder = builder.no_proxy();
+    }
     if !roots.is_empty() {
         builder = builder.tls_certs_only(roots.iter().cloned());
     }
@@ -98,12 +117,13 @@ impl WoopsaClient {
             ));
         }
         Ok(WoopsaClient {
-            http: http_client(&[])?,
+            http: http_client(&[], true)?,
             base,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_response_size: DEFAULT_MAX_RESPONSE_SIZE,
             authorization: None,
             root_certificates: Vec::new(),
+            use_proxy: true,
         })
     }
 
@@ -135,7 +155,16 @@ impl WoopsaClient {
             return Err(WoopsaError::invalid_operation("No certificate in PEM data"));
         }
         self.root_certificates.extend(roots);
-        self.http = http_client(&self.root_certificates)?;
+        self.http = http_client(&self.root_certificates, self.use_proxy)?;
+        Ok(self)
+    }
+
+    /// Connect to the server directly, even if the environment (`HTTP_PROXY`
+    /// and others) or the operating system names a proxy. Over plain HTTP a
+    /// proxy sees the commands and the credentials.
+    pub fn without_proxy(mut self) -> Result<Self, WoopsaError> {
+        self.use_proxy = false;
+        self.http = http_client(&self.root_certificates, false)?;
         Ok(self)
     }
 
@@ -306,6 +335,9 @@ impl WoopsaClient {
         }
         let json: Value = match serde_json::from_slice(body) {
             Ok(json) => json,
+            Err(e) if e.to_string().starts_with("recursion limit exceeded") => {
+                return Err(WoopsaError::other(format!("{TOO_NESTED}: {e}")));
+            }
             Err(e) if status.is_success() => {
                 return Err(WoopsaError::other(format!("Invalid JSON response: {e}")));
             }
@@ -349,11 +381,19 @@ fn error_from_wire(type_name: &str, message: &str, http_status: u16) -> WoopsaEr
         // unknown type name: fall back to the HTTP status mapping
         (Err(_), 404) => WoopsaError::NotFound,
         (Err(_), 400) => WoopsaError::InvalidOperation,
-        (Err(_), _) => return WoopsaError::Other(format!("{type_name}: {message}")),
+        (Err(_), _) => return WoopsaError::Other(printable(&format!("{type_name}: {message}"))),
     };
     // A server of this crate has already put the kind of error in front.
     let prefix = error(String::new()).to_string();
-    error(message.strip_prefix(&prefix).unwrap_or(message).to_string())
+    error(printable(message.strip_prefix(&prefix).unwrap_or(message)))
+}
+
+/// Errors end up in log files, where a line break could forge an entry.
+fn printable(message: &str) -> String {
+    let characters = message.chars().take(MAX_ERROR_LENGTH);
+    characters
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// Parse a `{"Value":…,"Type":"…"}` envelope into a [`WoopsaValue`]
@@ -375,7 +415,8 @@ pub fn parse_value_envelope(json: &Value) -> Result<WoopsaValue, WoopsaError> {
         json.get("Type")
             .and_then(Value::as_str)
             .ok_or_else(|| WoopsaError::other("Missing Type in value envelope"))?,
-    )?;
+    )
+    .map_err(|e| WoopsaError::other(printable(&e.to_string())))?;
 
     let wire = json
         .get("Value")
@@ -399,11 +440,12 @@ pub fn parse_value_envelope(json: &Value) -> Result<WoopsaValue, WoopsaError> {
     };
 
     // A value that contradicts its type must not reach the application.
-    let mut value = WoopsaValue::new_checked(&as_text, value_type)
-        .map_err(|e| WoopsaError::other(format!("Invalid value from the server: {e}")))?;
+    let mut value = WoopsaValue::new_checked(&as_text, value_type).map_err(|e| {
+        WoopsaError::other(printable(&format!("Invalid value from the server: {e}")))
+    })?;
     if let Some(ts) = json.get("TimeStamp").and_then(Value::as_str) {
         let timestamp = parse_date_time(ts)
-            .map_err(|_| WoopsaError::other(format!("Invalid TimeStamp: {ts}")))?;
+            .map_err(|_| WoopsaError::other(printable(&format!("Invalid TimeStamp: {ts}"))))?;
         value = value.with_timestamp(timestamp);
     }
     Ok(value)
@@ -457,7 +499,7 @@ pub struct SubscriptionChannel {
     unreported_loss: Option<String>,
     /// Ids on the server that nobody uses: a call was cancelled before the
     /// answer to its registration arrived.
-    orphans: Vec<i64>,
+    orphans: HashSet<i64>,
     /// Whether the server has accepted a wait on this channel. If not, a new
     /// channel does not help either, so the pauses must grow.
     proven: bool,
@@ -486,7 +528,7 @@ impl SubscriptionChannel {
             registrations: Vec::new(),
             next_id: 1,
             unreported_loss: None,
-            orphans: Vec::new(),
+            orphans: HashSet::new(),
             proven: false,
             reopen_delay: MIN_RECONNECT_DELAY,
         })
@@ -598,6 +640,10 @@ impl SubscriptionChannel {
     /// Wait for notifications (`WaitNotification`). Returns an empty list when
     /// the server has none within its waiting time.
     ///
+    /// The value of a notification is `Null` when the property cannot be read,
+    /// for example because a sensor is broken. If the server gets no answer at
+    /// all from the sensor, there is no notification.
+    ///
     /// The next call acknowledges what this one returned. If a connection
     /// breaks, the call reconnects, with growing pauses, for up to
     /// [`DEFAULT_RECONNECT_TIMEOUT`]; notifications that were not acknowledged
@@ -618,8 +664,14 @@ impl SubscriptionChannel {
         let mut deadline = None;
         let mut delay = MIN_RECONNECT_DELAY;
         loop {
+            let asked = tokio::time::Instant::now();
             let mut error = match self.next_batch().await {
-                Ok(batch) => return Ok(batch),
+                Ok(batch) => {
+                    if batch.is_empty() {
+                        tokio::time::sleep_until(asked + MIN_WAIT).await;
+                    }
+                    return Ok(batch);
+                }
                 Err(error) => error,
             };
             if matches!(error, WoopsaError::InvalidSubscriptionChannel(_)) {
@@ -659,12 +711,14 @@ impl SubscriptionChannel {
         match result {
             // It would be the same batch every time. Registering again empties
             // the queue and starts with the current values.
-            Err(WoopsaError::Other(why)) if why.starts_with(TOO_LARGE) => {
+            Err(WoopsaError::Other(why))
+                if why.starts_with(TOO_LARGE) || why.starts_with(TOO_NESTED) =>
+            {
                 self.orphans
                     .extend(self.registrations.iter().filter_map(|r| r.server_id));
                 self.register_all_again();
                 self.unreported_loss = Some(why.clone());
-                // Once more, so the current values alone are too large.
+                // Once more, so the current values alone are the reason.
                 if !std::mem::take(&mut self.proven) {
                     self.pause().await;
                 }
@@ -706,21 +760,29 @@ impl SubscriptionChannel {
         if let Some(last) = batch.last().and_then(|n| n["Id"].as_i64()) {
             self.last_notification_id = last;
         }
+        let known: HashMap<i64, i64> = (self.registrations.iter())
+            .filter_map(|registration| Some((registration.server_id?, registration.id)))
+            .collect();
+        let mut unknown = HashSet::new();
         batch.retain_mut(|notification| {
             let Some(server_id) = notification["SubscriptionId"].as_i64() else {
                 return false;
             };
-            let registration = self
-                .registrations
-                .iter()
-                .find(|r| r.server_id == Some(server_id));
-            if let Some(registration) = registration {
-                notification["SubscriptionId"] = registration.id.into();
-            } else if !self.orphans.contains(&server_id) {
-                self.orphans.push(server_id);
+            let id = known.get(&server_id);
+            match id {
+                Some(id) => notification["SubscriptionId"] = (*id).into(),
+                None => {
+                    unknown.insert(server_id);
+                }
             }
-            registration.is_some()
+            id.is_some()
         });
+        if unknown.len() > MAX_ORPHANS {
+            return Err(WoopsaError::invalid_subscription_channel(
+                "It has many subscriptions that nobody requested",
+            ));
+        }
+        self.orphans.extend(unknown);
         Ok(batch)
     }
 
@@ -752,10 +814,10 @@ impl SubscriptionChannel {
     /// Makes the subscriptions on the server match `registrations`. A failed or
     /// cancelled call is continued by the next one.
     async fn synchronize(&mut self) -> Result<(), WoopsaError> {
-        while let Some(orphan) = self.orphans.last() {
+        while let Some(orphan) = self.orphans.iter().next().copied() {
             let args = HashMap::from([
                 ("SubscriptionChannel".to_string(), integer(self.channel_id)),
-                ("SubscriptionId".to_string(), integer(*orphan)),
+                ("SubscriptionId".to_string(), integer(orphan)),
             ]);
             let result = self
                 .client
@@ -766,7 +828,7 @@ impl SubscriptionChannel {
                 // Any other error: it does not exist, which is the goal.
                 _ => {}
             }
-            self.orphans.pop();
+            self.orphans.remove(&orphan);
         }
         for registration in &mut self.registrations {
             let now = tokio::time::Instant::now();

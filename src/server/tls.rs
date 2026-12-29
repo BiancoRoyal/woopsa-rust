@@ -16,7 +16,8 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
 /// Serve `router` over HTTPS (TLS 1.2 and 1.3) on `listener`.
 ///
 /// `certificate_chain_pem` starts with the server certificate, followed by
-/// the intermediate certificates.
+/// the intermediate certificates. Limits and how to stop it are the same as for
+/// [`serve_http`](super::serve_http).
 pub async fn serve_tls(
     listener: tokio::net::TcpListener,
     router: Router,
@@ -42,9 +43,9 @@ pub async fn serve_tls(
 
     let tls = RustlsAcceptor::new(RustlsConfig::from_config(Arc::new(config)))
         .acceptor(super::connection::Acceptor);
-    super::with_limits(axum_server::from_tcp(listener.into_std()?)?.acceptor(tls))
-        .serve(router.into_make_service())
-        .await
+    let server = axum_server::from_tcp(listener.into_std()?)?.acceptor(tls);
+    let (server, _stop) = super::with_limits(server);
+    server.serve(router.into_make_service()).await
 }
 
 /// Generate a self-signed certificate for the given DNS names or IP addresses;

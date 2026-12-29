@@ -40,7 +40,11 @@ Completed with v0.2.0:
       (`interop/machinery.sh`)
 - [x] Review of the public API, see `CHANGELOG.md`
 - [x] Damaged requests (`tests/malformed_input.rs`)
-- [ ] Soak test: memory, tasks and CPU must not grow; a short version in CI
+- [x] Soak test: memory, tasks and CPU must not grow; a short version in CI
+- [x] Hostile clients, servers and gateways, stopping, broken sensors
+      (`tests/resilience.rs`)
+- [x] Ten job orders of different structure, also through a real OPC UA server
+      (`examples/woodworking`)
 - [ ] Release
 
 ## 1.3 and later

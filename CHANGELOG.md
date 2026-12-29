@@ -13,6 +13,7 @@ Implements the WOOPSA specification 1.2.1 completely.
   Machinery, for server and client
 - `serve_http` closes stalled connections; limits for channels, subscriptions,
   memory, and the size of responses
+- `WoopsaClient::without_proxy`
 
 ### Changed for users of 0.3
 
@@ -20,6 +21,15 @@ Implements the WOOPSA specification 1.2.1 completely.
 - `SubscriptionConfig` can only be created with `default()`, its fields are set
   afterwards. New settings will then not break your code.
 - `serve` returns `std::io::Result<()>`
+- A server that is stopped by dropping its future closes its connections. It
+  used to execute the commands of clients that were still connected.
+- Commands of a client that has given up are not begun any more, nor is the rest
+  of its `MultiRequest`. Wait for the answer before closing the connection.
+- Subscribers receive `Null` when a property cannot be read any more. They used
+  to hear nothing.
+- Pages of the server itself need `allow_origins` or authentication to write if
+  the server is reached by a public name
+- `JsonData` properties are limited to 100 levels when written, 120 when read
 - `WoopsaError::http_status` returns `u16`, also without the feature `server`
 - `match` on `WoopsaErrorType` needs a `_` arm
 - No longer public, because only the server needs them: the module `meta`, the

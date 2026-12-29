@@ -146,7 +146,7 @@ Different from OPC UA or left out:
 - Results whose id is empty or contains `/` cannot be part of a path. The
   methods return them, the folder `Results` does not show them.
 - Limits against overload: 100 levels of nesting, 16 MiB for all job orders of
-  a machine, 1000 operands in a filter, 1000 characters in a pattern.
+  a machine, 1 KiB for the comment of a command (the rest is cut off), 1000 operands in a filter, 1000 characters in a pattern.
 - File transfer, components, counters, maintenance and OPC UA alarms.
 
 ### Compared with OPC UA
@@ -161,7 +161,10 @@ itself has understood it; the 11 methods for job orders in 7 situations each
 events and responses of two jobs, one of them interrupted; energy; results with
 their methods, filters and handles. Only times and generated ids are ignored.
 A second check kills and freezes the OPC UA server and expects errors instead of
-old values, a new connection and the hint that events may be lost.
+old values, a new connection and the hint that events may be lost. A third one
+sends the ten job orders of `examples/woodworking` through the bridge: from a
+minimal one to 401 materials, with bills of material, nested parameters and all
+types. What the OPC UA server has understood must be what was sent.
 
 The answers are the same except for the following points, which the comparison
 lists with the expected values. Anything else makes it fail.

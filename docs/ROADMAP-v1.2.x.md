@@ -15,10 +15,12 @@ kommt deshalb direkt 1.2.1, ohne Zwischenversionen.
 | Abos überstehen Abbrüche und Neustarts, Lücken werden gemeldet | `tests/reconnect.rs`, `tests/hardening.rs` |
 | Maschinen wie in OPC UA for Machinery (Feature `machinery`) | `tests/machinery.rs`, `interop/machinery.sh` gegen einen echten OPC-UA-Server |
 | Beschädigte Anfragen | `tests/malformed_input.rs` |
+| Feindliche Clients, Server und Gateways, Anhalten, defekte Sensoren | `tests/resilience.rs` |
+| Aufträge verschiedenster Struktur | `examples/woodworking`, in `interop/machinery.sh` auch gegen einen echten OPC-UA-Server |
+| Speicher, Tasks und CPU wachsen nicht an | `tests/soak.rs`, in der CI eine Minute |
 | Stabile öffentliche API | Durchsicht, Änderungen in `CHANGELOG.md` |
 
-Offen bis zur Freigabe: der Dauertest. Viele Abos, große Bäume und
-Verbindungsabbrüche dürfen Speicher, Tasks und CPU nicht anwachsen lassen.
+Offen ist nur die Freigabe.
 
 ## 1.3 und später
 

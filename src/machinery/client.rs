@@ -10,7 +10,8 @@ use super::encoding::{DecodeError, Encoding, LocalizedText, Structure, decode, o
 use super::events::EventPage;
 use super::jobs::{ControlCommand, OrderCommand, status_from};
 use super::monitoring::{
-    Identification, MachineryItemState, Measurement, OperationMode, ProcessValueStatus, Resource,
+    Identification, MachineryItemState, Measurement, NO_VALUE, OperationMode, ProcessValueStatus,
+    Resource,
 };
 use super::nodes::{decoded, encoded};
 use super::results::{AcknowledgeAnswer, ResultAnswer, ResultIdsAnswer, ResultQuery};
@@ -20,7 +21,7 @@ use super::types::{
 };
 use crate::client::{SubscriptionChannel, WoopsaClient};
 use crate::error::WoopsaError;
-use crate::value::WoopsaValue;
+use crate::value::{WoopsaValue, WoopsaValueType};
 
 const JOB_CONTROL: &str = "JobManagement/JobOrderControl";
 const JOB_RESULTS: &str = "JobManagement/JobOrderResults";
@@ -190,8 +191,10 @@ impl MachineClient {
     /// A number, or `None` if the server answers that it has no value.
     async fn known(&self, path: &str) -> Result<Option<f64>, WoopsaError> {
         match self.read(path).await {
+            Ok(value) if value.value_type() == WoopsaValueType::Null => Ok(None),
             Ok(value) => value.as_f64().map(Some),
-            Err(WoopsaError::Other(_)) => Ok(None),
+            // Any other error says nothing about the value.
+            Err(WoopsaError::Other(why)) if why == NO_VALUE => Ok(None),
             Err(error) => Err(error),
         }
     }

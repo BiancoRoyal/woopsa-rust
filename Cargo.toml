@@ -77,6 +77,10 @@ name = "woopsa-ctt"
 path = "src/bin/ctt.rs"
 required-features = ["client"]
 
+[[example]]
+name = "woodworking"
+required-features = ["server", "client", "machinery"]
+
 [[test]]
 name = "server_integration"
 path = "tests/server_integration.rs"
@@ -135,4 +139,14 @@ required-features = ["server", "machinery"]
 [[test]]
 name = "soak"
 path = "tests/soak.rs"
+required-features = ["server", "client", "tls", "machinery"]
+
+[[test]]
+name = "woodworking"
+path = "tests/woodworking.rs"
 required-features = ["server", "client", "machinery"]
+
+[[test]]
+name = "resilience"
+path = "tests/resilience.rs"
+required-features = ["server", "client", "tls", "machinery"]

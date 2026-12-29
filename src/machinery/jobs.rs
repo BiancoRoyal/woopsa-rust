@@ -162,6 +162,16 @@ pub trait JobProvider: Send + Sync {
 /// All orders together, so that every client can read `JobOrderList`.
 const MAX_BYTES: usize = 16 << 20;
 const REASON: &str = "ReasonForStateChange";
+/// Bytes of a comment that are kept. Responses do not count for `MAX_BYTES`.
+const MAX_COMMENT: usize = 1024;
+
+fn shortened(text: &str) -> String {
+    let mut end = text.len().min(MAX_COMMENT);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
 
 type Acceptance = Box<dyn Fn(&JobOrder) -> ReturnStatus + Send + Sync>;
 
@@ -410,7 +420,9 @@ impl JobManagement {
                 response.end_time.get_or_insert(now);
             }
             if let Some(reason) = comment.first() {
-                response.set_data(REASON, reason.clone());
+                // Not refused: the command matters more, such as `Abort`.
+                let reason = LocalizedText::new(shortened(&reason.locale), shortened(&reason.text));
+                response.set_data(REASON, reason);
             } else if !matches!(before.0, JobState::Ended | JobState::Aborted) {
                 // It was the reason for the change before.
                 let data = response.job_response_data.iter_mut();
@@ -555,19 +567,30 @@ impl JobManagement {
         allowed.next().map(|job| job.order.clone())
     }
 
-    /// Begins to execute this job order, which must be allowed to start.
-    pub fn begin(&self, job_order_id: &str) -> Result<(), ReturnStatus> {
-        self.change(job_order_id, &[], |job| {
+    /// Begins to execute this job order, which must be allowed to start, and
+    /// returns it. Execute the returned one: a client may have updated the order
+    /// since the machine has [seen](Self::next) it.
+    pub fn begin(&self, job_order_id: &str) -> Result<JobOrder, ReturnStatus> {
+        let mut inner = self.lock();
+        self.change_locked(&mut inner, job_order_id, &[], |job| {
             check(job.state == JobState::AllowedToStart)?;
             job.state = JobState::Running;
             Ok(())
-        })
+        })?;
+        Ok(inner.find(job_order_id)?.order.clone())
     }
 
     /// How far the preparation of an order is that has not begun yet:
-    /// `Waiting` at first, then `Ready` and possibly `Loaded`.
-    pub fn set_prepared(&self, job_order_id: &str, substate: Substate) -> Result<(), ReturnStatus> {
-        self.change(job_order_id, &[], |job| {
+    /// `Waiting` at first, then `Ready` and possibly `Loaded`. Returns the order
+    /// to compare it with the prepared one, as a client may have updated it just
+    /// before. An update after this call makes it `Waiting` again.
+    pub fn set_prepared(
+        &self,
+        job_order_id: &str,
+        substate: Substate,
+    ) -> Result<JobOrder, ReturnStatus> {
+        let mut inner = self.lock();
+        self.change_locked(&mut inner, job_order_id, &[], |job| {
             if !matches!(
                 substate,
                 Substate::Waiting | Substate::Ready | Substate::Loaded
@@ -577,7 +600,8 @@ impl JobManagement {
             check(!job.has_begun())?;
             job.prepared = substate;
             Ok(())
-        })
+        })?;
+        Ok(inner.find(job_order_id)?.order.clone())
     }
 
     /// The machine interrupts the execution, for example because of a fault.

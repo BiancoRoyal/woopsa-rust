@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Operates the Rust example machine and an OPC UA machine, made with the
-# official .NET packages, in the same way and compares all answers.
+# official .NET packages, in the same way and compares all answers. The OPC UA
+# machine also works off the job orders of the example `woodworking`.
 # Needs cargo, dotnet 10 and curl. Exit code 0: everything passed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -47,19 +48,26 @@ restart() {
   start bridge2 "$bridge/opcua-bridge" opc.tcp://127.0.0.1:18134/machine 127.0.0.1:18135
   "$bridge/restart" http://127.0.0.1:18135/woopsa "${opcua[@]}" 18134 "$work/pki2"
 }
+woodworking() {
+  start opcua3 "${opcua[@]}" 18136 "$work/pki3" "$work/wood.jsonl"
+  start bridge3 "$bridge/opcua-bridge" opc.tcp://127.0.0.1:18136/machine 127.0.0.1:18137
+  wait_for 18137
+  "$bridge/woodworking" http://127.0.0.1:18137/woopsa "$work/wood.jsonl"
+}
 
-# Both at the same time; they do not depend on each other. Each is a process of
+parts=(compare restart woodworking)
+# All at the same time; they do not depend on each other. Each is a process of
 # its own, which has to stop the servers that it starts.
 running=()
-for part in compare restart; do
+for part in "${parts[@]}"; do
   (trap stop_servers EXIT; servers=(); "$part") >"$work/$part.txt" 2>&1 &
   running+=($!)
 done
 failed=0
-for index in 0 1; do
+for index in "${!running[@]}"; do
   wait "${running[$index]}" || failed=1
 done
-for part in compare restart; do
+for part in "${parts[@]}"; do
   echo "== $part"
   cat "$work/$part.txt"
 done

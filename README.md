@@ -157,6 +157,7 @@ let interval = Duration::from_millis(100);
 channel.register("/WeatherStation/Temperature", interval, interval).await?;
 loop {
     match channel.wait_notifications().await {
+        // A value is `Null` when its property cannot be read.
         Ok(batch) => println!("{batch:?}"),
         Err(WoopsaError::NotificationsLost(why)) => eprintln!("gap: {why}"),
         Err(error) => return Err(error),
@@ -179,28 +180,53 @@ slow getter must not stop the others:
 | Request body | 2 MB, received within 60 s | |
 | Answer of a `MultiRequest` | 16 MiB, later requests are not executed | |
 | Clients that send no complete request, or read no answer | closed after 30 s, or 60 s | use `serve_http` or `serve_tls` |
+| Levels of a `JsonData` property | written 100, read 120 | |
+| Comment of a command for a job order | the first 1 KiB is kept | |
 | Client: time per request | 60 s | `WoopsaClient::with_request_timeout` |
 | Client: size of an answer | 64 MiB | `WoopsaClient::with_max_response_size`, at least 17 MiB for subscriptions |
+
+- Dropping the future of `serve_http` or `serve_tls`, for example in `select!`
+  with `tokio::signal::ctrl_c()`, stops the server and closes all connections.
+  After that, no command is begun any more, not even the rest of a
+  `MultiRequest`. One that is running just then is completed, but the client does
+  not get the answer.
+- The same holds when a client gives up or disconnects: what has not begun by
+  then is not executed.
+- A subscriber receives `Null` when a getter fails or panics, and the value once
+  it can be read again. A getter that hangs reports nothing, so give device
+  access a timeout.
 
 - Getters, setters and methods may block; they run on threads of their own.
   tokio provides 512 of them, and subscriptions use at most 256. A getter that
   never returns occupies its thread for good, so give device access a timeout.
+  To end a program in spite of it, use `Runtime::shutdown_timeout`.
   If more than 256 subscribed getters hang at the same time, all notifications
   wait until one of them returns.
 - Waiting clients need no thread.
 - Browsers may only write and invoke from pages of the same origin. Allow others
   with `allow_origins(router, ["https://hmi.example"])`. A reverse proxy must
   forward the original `Host` header, or its public address must be listed.
-- Without authentication, anyone who reaches the server can operate the machine,
-  including websites that redirect their own name to it (DNS rebinding). Use
-  `AuthConfig` unless the network is closed.
+- Without authentication, anyone who reaches the server can operate the machine.
+  Use `AuthConfig` unless the network is closed.
+- Without `AuthConfig`, pages of the server itself may only write and invoke if
+  it is reached by an address or a local name (`press`, `press.local`,
+  `.internal`, `.home.arpa`). Any website could let its own public name point to
+  the server (DNS rebinding), so list such names with `allow_origins`.
 - A page of the same host may write over HTTPS although it was loaded over plain
   HTTP. Do not serve pages over HTTP next to it.
 - The server speaks HTTP/1.1.
 - The number of connections is not limited; the operating system or a reverse
-  proxy has to do that.
+  proxy has to do that. When they are used up, those that exist go on; new ones
+  are accepted again when the silent ones have been closed after 30 s.
+- Every subscription costs processor time, at most 200 readings per second. Lower
+  `SubscriptionConfig::max_subscriptions` if clients are not trusted.
 - The client never follows redirects, because they could lead a write command
   or the credentials to another server.
+- The client uses the proxy that the environment names (`HTTP_PROXY` and others).
+  Over plain HTTP that proxy sees commands and credentials;
+  `WoopsaClient::without_proxy` connects directly.
+- Parsed JSON needs up to 60 times the memory of its text. Lower
+  `with_max_response_size` for servers that are not trusted.
 
 ## Machines as in OPC UA for Machinery
 
@@ -230,6 +256,13 @@ order to the acknowledged result:
 ```text
 cargo run --example machinery_server --features server,machinery
 cargo run --example machinery_client --features client,machinery
+```
+
+A third one works off ten orders for wooden products, from a dowel without any
+details to a log house with 400 kinds of material, and checks every answer:
+
+```text
+cargo run --example woodworking --features server,client,machinery
 ```
 
 This is the same information over WOOPSA, not an OPC UA server: OPC UA clients

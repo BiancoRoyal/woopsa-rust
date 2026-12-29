@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use crate::error::WoopsaError;
 use crate::node::WoopsaNode;
 use crate::path::path_segments;
+use crate::server::auth::Authenticated;
 use crate::server::multirequest::{
     bind_arguments, guarded_blocking, handle_invoke, handle_meta, handle_read, handle_write,
 };
@@ -171,6 +172,11 @@ struct AllowedOrigins(Arc<[String]>);
 ///
 /// Behind a reverse proxy, either let it forward the original `Host` header or
 /// list the public address here; otherwise the server's own pages look foreign.
+///
+/// Without [`AuthConfig`](super::AuthConfig), pages of the server itself must be
+/// listed as well if its name is a public one, such as `plant.example.com`. The
+/// owner of any other public name can let it point to the server (DNS
+/// rebinding), and to a browser its website then is one of the server.
 pub fn allow_origins<S: Into<String>>(
     router: Router,
     origins: impl IntoIterator<Item = S>,
@@ -202,11 +208,30 @@ fn is_foreign_website(request: &Request) -> bool {
         let host = host.map(|host| host.strip_suffix(port).unwrap_or(host));
         host.is_some_and(|host| host.eq_ignore_ascii_case(authority))
     });
+    let own = own
+        && (request.extensions().get::<Authenticated>().is_some()
+            || host.is_some_and(is_private_name));
     let allowed = request
         .extensions()
         .get::<AllowedOrigins>()
         .is_some_and(|allowed| allowed.0.iter().any(|o| o.eq_ignore_ascii_case(origin)));
     !own && !allowed
+}
+
+/// Whether nobody on the internet can own `host` (with or without a port): an
+/// address, a name without a domain, or one of a domain reserved for local use.
+fn is_private_name(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name.starts_with('[')
+        || name.parse::<std::net::Ipv4Addr>().is_ok()
+        || !name.contains('.')
+        || [".localhost", ".local", ".internal", ".home.arpa"]
+            .iter()
+            .any(|domain| name.ends_with(domain))
 }
 
 /// Form fields of the request; unreadable bodies yield a Woopsa error.
@@ -219,7 +244,8 @@ impl<S: Send + Sync> FromRequest<S> for Form {
         if is_foreign_website(&request) {
             discard_request(request).await;
             return Err(error_response(WoopsaError::invalid_operation(
-                "Requests from other websites are not allowed",
+                "Requests from other websites are not allowed; the server can allow them with \
+                 allow_origins",
             )));
         }
         read_body(request.into_limited_body())

@@ -121,7 +121,11 @@ async fn a_getter_that_panics_later_keeps_its_subscription() {
         1
     );
     broken.store(true, Ordering::SeqCst);
-    tokio::time::sleep(50 * MS).await;
+    let unknown = &channel.wait_notifications().await.unwrap()[0]["Value"];
+    assert_eq!(
+        (&unknown["Value"], &unknown["Type"]),
+        (&Value::Null, &"Null".into())
+    );
     value.store(2, Ordering::SeqCst);
     broken.store(false, Ordering::SeqCst);
     assert_eq!(
@@ -367,11 +371,11 @@ async fn other_websites_cannot_operate_the_machine() {
 
     // behind a proxy that forwards the host, with or without the default port
     for (origin, host, expected) in [
-        ("https://plant.example", "plant.example", 200),
-        ("https://plant.example", "plant.example:443", 200),
-        ("http://plant.example", "plant.example:80", 200),
-        ("https://plant.example", "plant.example:80", 400),
-        ("https://plant.example:8443", "plant.example", 400),
+        ("https://plant.local", "plant.local", 200),
+        ("https://plant.local", "plant.local:443", 200),
+        ("http://plant.local", "plant.local:80", 200),
+        ("https://plant.local", "plant.local:80", 400),
+        ("https://plant.local:8443", "plant.local", 400),
     ] {
         let request = reqwest::Client::new()
             .post(format!("{base}/write/Level"))

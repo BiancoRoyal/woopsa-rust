@@ -1,7 +1,7 @@
 //! Result management: Machinery Result.
 
 use std::cmp::Ordering;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::json;
@@ -99,6 +99,12 @@ pub trait ResultProvider: Send + Sync {
     /// The results to be shown in the folder `Results`.
     fn results(&self) -> Result<Vec<Arc<ResultData>>, WoopsaError>;
 
+    /// One of [`results`](Self::results). Override it if there are many.
+    fn shown_result(&self, result_id: &str) -> Result<Option<Arc<ResultData>>, WoopsaError> {
+        let mut results = self.results()?.into_iter();
+        Ok(results.find(|result| result.result_meta_data.result_id == result_id))
+    }
+
     /// Every new result, as [`ResultEvent`].
     fn events(&self) -> Arc<EventLog>;
 }
@@ -128,6 +134,8 @@ pub struct ResultStore {
 struct Inner {
     /// The latest one at the end.
     results: VecDeque<Arc<ResultData>>,
+    /// The same ones by their ids.
+    by_id: HashMap<String, Arc<ResultData>>,
     handles: VecDeque<u32>,
     last_handle: u32,
 }
@@ -140,10 +148,6 @@ impl Default for ResultStore {
 }
 
 impl Inner {
-    fn position(&self, result_id: &str) -> Option<usize> {
-        (self.results.iter()).position(|result| result.result_meta_data.result_id == result_id)
-    }
-
     fn handle(&mut self) -> u32 {
         // 0 means that there is no handle.
         self.last_handle = self.last_handle.checked_add(1).unwrap_or(1);
@@ -192,10 +196,13 @@ impl ResultStore {
         }
         let result = Arc::new(result);
         let mut inner = self.lock();
-        if let Some(position) = inner.position(&result.result_meta_data.result_id) {
-            inner.results.remove(position);
+        let id = &result.result_meta_data.result_id;
+        if let Some(old) = inner.by_id.insert(id.clone(), Arc::clone(&result)) {
+            inner.results.retain(|result| !Arc::ptr_eq(result, &old));
         } else if inner.results.len() == self.capacity {
-            inner.results.pop_front();
+            if let Some(oldest) = inner.results.pop_front() {
+                inner.by_id.remove(&oldest.result_meta_data.result_id);
+            }
         }
         inner.results.push_back(Arc::clone(&result));
         self.events.push(&ResultEvent {
@@ -214,8 +221,7 @@ impl ResultProvider for ResultStore {
 
     fn by_id(&self, result_id: &str, _timeout: i32) -> Result<ResultAnswer, WoopsaError> {
         let mut inner = self.lock();
-        let position = inner.position(result_id);
-        let result = position.map(|position| Arc::clone(&inner.results[position]));
+        let result = inner.by_id.get(result_id).cloned();
         Ok(inner.answer(result))
     }
 
@@ -277,20 +283,16 @@ impl ResultProvider for ResultStore {
     fn acknowledge(&self, result_ids: &[String]) -> Result<AcknowledgeAnswer, WoopsaError> {
         let mut inner = self.lock();
         let mut acknowledged = HashSet::new();
-        let errors: Vec<i32> = {
-            let known = inner.results.iter();
-            let known: HashSet<&str> =
-                (known.map(|result| &*result.result_meta_data.result_id)).collect();
-            (result_ids.iter())
-                .map(|id| {
-                    if known.contains(id.as_str()) && acknowledged.insert(id.as_str()) {
-                        0
-                    } else {
-                        UNKNOWN_RESULT
-                    }
-                })
-                .collect()
-        };
+        let errors: Vec<i32> = (result_ids.iter())
+            .map(|id| {
+                if inner.by_id.remove(id).is_some() {
+                    acknowledged.insert(id.as_str());
+                    0
+                } else {
+                    UNKNOWN_RESULT
+                }
+            })
+            .collect();
         (inner.results)
             .retain(|result| !acknowledged.contains(&*result.result_meta_data.result_id));
         if errors.iter().all(|error| *error == 0) {
@@ -304,6 +306,10 @@ impl ResultProvider for ResultStore {
 
     fn results(&self) -> Result<Vec<Arc<ResultData>>, WoopsaError> {
         Ok(self.lock().results.iter().cloned().collect())
+    }
+
+    fn shown_result(&self, result_id: &str) -> Result<Option<Arc<ResultData>>, WoopsaError> {
+        Ok(self.lock().by_id.get(result_id).cloned())
     }
 
     fn events(&self) -> Arc<EventLog> {
@@ -321,9 +327,12 @@ impl ResultsFolder {
     }
 
     fn find(&self, name: &str) -> Result<Arc<ResultData>, WoopsaError> {
-        (self.0.results()?.into_iter())
-            .find(|result| result.result_meta_data.result_id == name && Self::is_name(name))
-            .ok_or_else(|| WoopsaError::not_found(name))
+        let result = if Self::is_name(name) {
+            self.0.shown_result(name)?
+        } else {
+            None
+        };
+        result.ok_or_else(|| WoopsaError::not_found(name))
     }
 }
 
@@ -368,7 +377,7 @@ impl WoopsaNode for ResultsFolder {
     fn invoke_method(
         &self,
         name: &str,
-        _arguments: &std::collections::HashMap<String, WoopsaValue>,
+        _arguments: &HashMap<String, WoopsaValue>,
     ) -> Result<WoopsaValue, WoopsaError> {
         Err(WoopsaError::not_found(name))
     }

@@ -35,7 +35,7 @@ the current stable Rust, the .NET 10 SDK and curl.
 |---|---|
 | `examples/machinery_server.rs` | a press as WOOPSA server |
 | `interop/opcua-machinery-server` | the same press as OPC UA server, made with the official .NET packages |
-| `interop/opcua-bridge` | provides the machines of an OPC UA server as WOOPSA machines; `compare` and `restart` are the checks |
+| `interop/opcua-bridge` | provides the machines of an OPC UA server as WOOPSA machines; `compare`, `restart` and `woodworking` are the checks |
 
 The bridge uses neither encryption nor users for OPC UA, so it is for tests and
 trusted networks only.
@@ -76,7 +76,8 @@ same requests.
 WOOPSA_SOAK_SECONDS=3600 cargo test --release --all-features --test soak -- --nocapture
 ```
 
-500 subscriptions, half of them over connections that break every 3 seconds,
-clients that disappear, calls, and a machine that works, all at once. Every
+500 subscriptions, half of them over connections that break every 3 seconds and
+half of them with TLS and a password, clients that disappear, attackers, calls,
+and a machine that works, all at once. Every
 value has to arrive exactly once, and memory, tasks and processor time must not
 grow. CI runs it for a minute.

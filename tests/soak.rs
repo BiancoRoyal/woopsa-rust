@@ -1,7 +1,8 @@
 //! Everything at once, for as long as wanted: many subscriptions, a large
 //! object model, interrupted connections, clients that disappear without a
-//! word, and a machine that works. Every value is checked, and memory, tasks
-//! and processor time must not grow.
+//! word, attackers, and a machine that works. Half of the clients use TLS and a
+//! password. Every value is checked, and memory, tasks and processor time must
+//! not grow.
 //!
 //! ```sh
 //! WOOPSA_SOAK_SECONDS=3600 cargo test --release --all-features --test soak -- --nocapture
@@ -18,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 use tokio::task::JoinSet;
@@ -27,12 +29,14 @@ use woopsa::machinery::{
     MachineryItemState, OrderCommand, ResultData, ResultStore, ReturnStatus, machines,
 };
 use woopsa::node::ArgumentInfo;
-use woopsa::server::{SubscriptionConfig, build_router, serve_http};
+use woopsa::server::{
+    AuthConfig, SubscriptionConfig, build_router, generate_self_signed_cert, serve_http, serve_tls,
+};
 use woopsa::{WoopsaError, WoopsaObject, WoopsaValue, WoopsaValueType};
 
 const MS: Duration = Duration::from_millis(1);
 /// Clients that keep their subscriptions; every second one over connections
-/// that break again and again.
+/// that break again and again, and half of them with TLS and a password.
 const CLIENTS: usize = 10;
 const SUBSCRIPTIONS: usize = 50;
 /// Objects and properties that nobody subscribes to.
@@ -67,6 +71,7 @@ struct Figures {
     channels: AtomicU64,
     jobs: AtomicU64,
     interruptions: AtomicU64,
+    attacks: AtomicU64,
     /// Losses that the client reported, as it has to.
     losses: AtomicU64,
 }
@@ -288,6 +293,99 @@ async fn operator(client: WoopsaClient, figures: Arc<Figures>) {
     }
 }
 
+/// Sends one thing and waits until the server has closed the connection.
+async fn send(address: SocketAddr, bytes: &[u8]) {
+    if let Ok(mut stream) = TcpStream::connect(address).await {
+        let _ = stream.write_all(bytes).await;
+        let _ = stream.shutdown().await;
+        let _ = tokio::time::timeout(5_000 * MS, stream.read_to_end(&mut Vec::new())).await;
+    }
+}
+
+/// Does what no client should. The others must not notice, and nothing may be
+/// left of it.
+async fn attacker(
+    open: SocketAddr,
+    tls: SocketAddr,
+    stranger: WoopsaClient,
+    figures: Arc<Figures>,
+) {
+    let client = WoopsaClient::new(format!("http://{open}/woopsa")).unwrap();
+    let nested = WoopsaValue::new_unchecked(
+        format!("{}{}", "[".repeat(120), "]".repeat(120)),
+        WoopsaValueType::JsonData,
+    );
+    let mut silent = std::collections::VecDeque::new();
+    for round in 0_u64.. {
+        // Connections that say nothing, or not everything.
+        for address in [open, tls] {
+            if let Ok(mut stream) = TcpStream::connect(address).await {
+                let _ = stream
+                    .write_all(b"POST /woopsa/write/X HTTP/1.1\r\nHost:")
+                    .await;
+                silent.push_back(stream);
+            }
+        }
+        while silent.len() > 100 {
+            silent.pop_front();
+        }
+        // Garbage, on both ports, and plain text where TLS is spoken.
+        let garbage: Vec<u8> = (0..2_000).map(|i| (i * round + i / 7) as u8).collect();
+        send(open, &garbage).await;
+        send(tls, &garbage).await;
+        send(tls, b"GET /woopsa/read/X HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        // More than is announced, less than is announced, too much.
+        for (length, sent) in [("5", 50), ("5000", 50), ("99999999999", 50), ("-1", 50)] {
+            let head =
+                format!("POST /woopsa/write/X HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n");
+            let request = format!("{head}Connection: close\r\n\r\n{}", "a".repeat(sent));
+            send(open, request.as_bytes()).await;
+        }
+        // A wrong password.
+        let refused = stranger.read("Plant/Object1/P1").await;
+        assert!(
+            matches!(refused, Err(WoopsaError::Unauthorized(_))),
+            "{refused:?}"
+        );
+        // Requests that make no sense.
+        let arguments = HashMap::from([("Data".into(), nested.clone())]);
+        let _ = client.invoke("Echo/Echo", &arguments).await;
+        for path in ["%2e%2e/%2e%2e", "Machines/Press/../..", "Client0/Count0/x"] {
+            assert!(client.read(path).await.is_err(), "{path}");
+        }
+        for (method, channel) in [("WaitNotification", -1), ("WaitNotification", i64::MAX)] {
+            let arguments = HashMap::from([
+                ("SubscriptionChannel".into(), channel.into()),
+                ("LastNotificationId".into(), i64::MIN.into()),
+            ]);
+            let path = format!("SubscriptionService/{method}");
+            assert!(client.invoke(&path, &arguments).await.is_err());
+        }
+        // An endless comment for a job that does not exist.
+        let machine = MachineClient::new(&client, "Machines/Press");
+        let comment = "x".repeat(100_000);
+        let comment = [woopsa::machinery::LocalizedText::new("en", comment)];
+        let status = machine
+            .control(ControlCommand::Abort, "nobody", &comment)
+            .await;
+        assert!(!status.unwrap().is_success());
+        // As many subscriptions as possible, as fast as possible, and away.
+        let size = HashMap::from([("NotificationQueueSize".into(), i64::from(i32::MAX).into())]);
+        let channel = client.invoke("SubscriptionService/CreateSubscriptionChannel", &size);
+        if let Ok(channel) = channel.await {
+            let register = |id| {
+                json!({"Id": id, "Verb": "invoke", "Path": "SubscriptionService/RegisterSubscription",
+                    "Arguments": {"SubscriptionChannel": channel.as_i64().unwrap(),
+                        "PropertyLink": "Plant/Object1/P1", "MonitorInterval": 0, "PublishInterval": 0}})
+            };
+            let requests: Vec<Value> = (0..100).map(register).collect();
+            let _ = client.multi_request(requests.into()).await;
+        }
+        figures.attacks.fetch_add(1, Relaxed);
+        tokio::time::sleep(200 * MS).await;
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Sample {
     heap: f64,
@@ -325,7 +423,16 @@ fn nothing_grows_and_nothing_is_lost() {
     let listen = || server.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let listener = listen();
     let address = listener.local_addr().unwrap();
-    server.spawn(serve_http(listener, router));
+    server.spawn(serve_http(listener, router.clone()));
+    let listener = listen();
+    let tls_address = listener.local_addr().unwrap();
+    let (key, certificate) = generate_self_signed_cert(&["127.0.0.1"]).unwrap();
+    let protected = AuthConfig::credentials("operator", "secret").protect(router);
+    let chain = certificate.clone();
+    server.spawn(async move {
+        let served = serve_tls(listener, protected, key.as_bytes(), chain.as_bytes()).await;
+        panic!("the server has ended: {served:?}");
+    });
     let idle_tasks = server.metrics().num_alive_tasks();
     let empty_heap = ALLOCATED.load(Relaxed);
 
@@ -336,18 +443,42 @@ fn nothing_grows_and_nothing_is_lost() {
         let _inside = clients.enter();
         let unreliable_listener = listen();
         let detour = unreliable_listener.local_addr().unwrap();
-        // The listener belongs to the runtime that has created it.
+        let unreliable_tls_listener = listen();
+        let tls_detour = unreliable_tls_listener.local_addr().unwrap();
+        // The listeners belong to the runtime that has created them.
         server.spawn(unreliable(unreliable_listener, address, figures.clone()));
+        server.spawn(unreliable(
+            unreliable_tls_listener,
+            tls_address,
+            figures.clone(),
+        ));
         let client = |address| WoopsaClient::new(format!("http://{address}/woopsa")).unwrap();
+        let secure = |address, password| {
+            let client = WoopsaClient::new(format!("https://{address}/woopsa")).unwrap();
+            let client = client
+                .with_root_certificate(certificate.as_bytes())
+                .unwrap();
+            client.with_credentials("operator", password).unwrap()
+        };
+        let clients = [
+            client(address),
+            client(detour),
+            secure(tls_address, "secret"),
+            secure(tls_detour, "secret"),
+        ];
         for number in 0..CLIENTS {
-            let client = client(if number % 2 == 0 { address } else { detour });
+            let client = clients[number % 4].clone();
             running.spawn(subscriber(client, number, figures.clone()));
         }
         for number in 0..4 {
-            running.spawn(caller(client(address), number, figures.clone()));
+            let client = clients[number % 2 * 2].clone();
+            running.spawn(caller(client, number, figures.clone()));
         }
-        running.spawn(passer_by(client(address), figures.clone()));
-        running.spawn(operator(client(address), figures.clone()));
+        running.spawn(passer_by(clients[0].clone(), figures.clone()));
+        running.spawn(passer_by(clients[2].clone(), figures.clone()));
+        running.spawn(operator(clients[2].clone(), figures.clone()));
+        let stranger = secure(tls_address, "guessed");
+        running.spawn(attacker(address, tls_address, stranger, figures.clone()));
     }
 
     let started = Instant::now();
@@ -378,7 +509,7 @@ fn nothing_grows_and_nothing_is_lost() {
             printed = Instant::now();
             let sample = samples[samples.len() - 1];
             println!(
-                "{:>6} s: {:6.2} MiB, {:4} tasks, {:4.2} cores, {} values, {} requests, {} channels, {} jobs, {} interruptions, {} losses",
+                "{:>6} s: {:6.2} MiB, {:4} tasks, {:4.2} cores, {} values, {} requests, {} channels, {} jobs, {} interruptions, {} attacks, {} losses",
                 started.elapsed().as_secs(),
                 sample.heap / MIB,
                 sample.tasks,
@@ -388,6 +519,7 @@ fn nothing_grows_and_nothing_is_lost() {
                 figures.channels.load(Relaxed),
                 figures.jobs.load(Relaxed),
                 figures.interruptions.load(Relaxed),
+                figures.attacks.load(Relaxed),
                 figures.losses.load(Relaxed),
             );
         }
@@ -412,6 +544,7 @@ fn nothing_grows_and_nothing_is_lost() {
         ("channels", &figures.channels),
         ("jobs", &figures.jobs),
         ("interruptions", &figures.interruptions),
+        ("attacks", &figures.attacks),
     ] {
         assert!(count.load(Relaxed) > 0, "no {name}");
     }
@@ -432,10 +565,10 @@ fn nothing_grows_and_nothing_is_lost() {
             std::thread::sleep(100 * MS);
         }
     };
-    // The detour goes on, and one task each that reads the properties and that
+    // The detours go on, and one task each that reads the properties and that
     // cleans up the channels.
     released("connections", &|| {
-        server.metrics().num_alive_tasks() <= idle_tasks + 3
+        server.metrics().num_alive_tasks() <= idle_tasks + 5
     });
     let heap = (ALLOCATED.load(Relaxed) - empty_heap) as f64 / MIB;
     println!("after the clients: {heap:.2} MiB more than before them");

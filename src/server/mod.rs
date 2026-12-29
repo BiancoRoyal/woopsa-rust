@@ -171,10 +171,33 @@ pub async fn serve(user_root: WoopsaObject, addr: std::net::SocketAddr) -> std::
 /// Unlike `axum::serve` it closes connections on which no complete request
 /// header arrives within 30 seconds, or whose client reads nothing for 60
 /// seconds, so stalled clients cannot pile up. Speaks HTTP/1.1.
+///
+/// To stop the server, drop the future or abort its task. That also closes the
+/// connections that are open, so no client can operate the machine any more;
+/// only a getter, setter or method that is already running is completed.
+///
+/// ```no_run
+/// # async fn go(listener: tokio::net::TcpListener, router: axum::Router) -> std::io::Result<()> {
+/// tokio::select! {
+///     result = woopsa::server::serve_http(listener, router) => result,
+///     _ = tokio::signal::ctrl_c() => Ok(()),
+/// }
+/// # }
+/// ```
 pub async fn serve_http(listener: tokio::net::TcpListener, router: Router) -> std::io::Result<()> {
-    with_limits(axum_server::from_tcp(listener.into_std()?)?.acceptor(connection::Acceptor))
-        .serve(router.into_make_service())
-        .await
+    let server = axum_server::from_tcp(listener.into_std()?)?.acceptor(connection::Acceptor);
+    let (server, _stop) = with_limits(server);
+    server.serve(router.into_make_service()).await
+}
+
+/// Closes all connections of a server when it is dropped. They have tasks of
+/// their own, which would otherwise outlive the server.
+struct StopOnDrop(axum_server::Control);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
 }
 
 /// How long a client may take to send the header of its next request.
@@ -182,14 +205,17 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn with_limits<Address: axum_server::Address, Acceptor>(
     mut server: axum_server::Server<Address, Acceptor>,
-) -> axum_server::Server<Address, Acceptor> {
+) -> (axum_server::Server<Address, Acceptor>, StopOnDrop) {
+    let control = axum_server::Control::new();
     server
         .http_builder()
         .http1()
         .header_read_timeout(HEADER_READ_TIMEOUT);
     // With HTTP/2 a single connection could hold a hundred unread answers
     // without ever stalling, which `Connection` could not notice.
-    server
+    let server = server
         .http1_only()
         .first_request_timeout(HEADER_READ_TIMEOUT)
+        .handle(axum_server::Handle::with_control(control.clone()));
+    (server, StopOnDrop(control))
 }
