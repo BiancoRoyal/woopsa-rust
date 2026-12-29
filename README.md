@@ -225,6 +225,8 @@ slow getter must not stop the others:
 - The client uses the proxy that the environment names (`HTTP_PROXY` and others).
   Over plain HTTP that proxy sees commands and credentials;
   `WoopsaClient::without_proxy` connects directly.
+- The client evaluates answers above 64 KiB on a thread of its own, so they do
+  not hold up other tasks.
 - Parsed JSON needs up to 60 times the memory of its text. Lower
   `with_max_response_size` for servers that are not trusted.
 

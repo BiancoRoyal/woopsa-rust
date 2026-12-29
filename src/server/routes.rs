@@ -31,7 +31,7 @@ use crate::node::WoopsaNode;
 use crate::path::path_segments;
 use crate::server::auth::Authenticated;
 use crate::server::multirequest::{
-    bind_arguments, guarded_blocking, handle_invoke, handle_meta, handle_read, handle_write,
+    Source, bind_arguments, guarded_blocking, handle_invoke, handle_meta, handle_read, handle_write,
 };
 use crate::server::resolver::{Resolved, resolve};
 use crate::server::subscription::{self, SubscriptionService};
@@ -354,7 +354,9 @@ async fn write_route(
 ) -> Response {
     // The C# client sends `Value`, the JavaScript client `value`.
     let value = form.remove("value").or_else(|| form.remove("Value"));
-    verb_response(guarded_blocking(move || handle_write(&state.root, &path, value)).await)
+    verb_response(
+        guarded_blocking(move || handle_write(&state.root, &path, value, Source::Form)).await,
+    )
 }
 
 /// `POST /{prefix}/invoke/{path}` — invoke a method with named form arguments.
@@ -367,7 +369,9 @@ async fn invoke_route(
     if state.is_wait_notification(&path) {
         return verb_response(wait_notification(&state, &path, &arguments).await);
     }
-    verb_response(guarded_blocking(move || handle_invoke(&state.root, &path, &arguments)).await)
+    verb_response(
+        guarded_blocking(move || handle_invoke(&state.root, &path, &arguments, Source::Form)).await,
+    )
 }
 
 async fn wait_notification(
@@ -381,7 +385,8 @@ async fn wait_notification(
     let meta = node
         .method_meta(method)
         .ok_or_else(|| WoopsaError::not_found(path))?;
-    let (channel, last) = subscription::wait_arguments(&bind_arguments(&meta, arguments)?)?;
+    let (channel, last) =
+        subscription::wait_arguments(&bind_arguments(&meta, arguments, Source::Form)?)?;
     let notifications = state.subscription.wait_notification(channel, last).await?;
     Ok(json!({ "Value": notifications, "Type": meta.return_type.as_str() }))
 }

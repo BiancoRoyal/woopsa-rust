@@ -17,7 +17,7 @@ kommt deshalb direkt 1.2.1, ohne Zwischenversionen.
 | Beschädigte Anfragen | `tests/malformed_input.rs` |
 | Feindliche Clients, Server und Gateways, Anhalten, defekte Sensoren | `tests/resilience.rs` |
 | Aufträge verschiedenster Struktur | `examples/woodworking`, in `interop/machinery.sh` auch gegen einen echten OPC-UA-Server |
-| Speicher, Tasks und CPU wachsen nicht an | `tests/soak.rs`, in der CI eine Minute |
+| Speicher, Tasks und CPU wachsen nicht an | `tests/soak.rs`; in der CI eine Minute für Speicher und Tasks, die CPU erst ab 10 Minuten, also im Lauf vor der Freigabe |
 | Stabile öffentliche API | Durchsicht, Änderungen in `CHANGELOG.md` |
 
 Offen ist nur die Freigabe.

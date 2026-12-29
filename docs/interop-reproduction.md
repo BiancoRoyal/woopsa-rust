@@ -80,4 +80,5 @@ WOOPSA_SOAK_SECONDS=3600 cargo test --release --all-features --test soak -- --no
 half of them with TLS and a password, clients that disappear, attackers, calls,
 and a machine that works, all at once. Every
 value has to arrive exactly once, and memory, tasks and processor time must not
-grow. CI runs it for a minute.
+grow. CI runs it for a minute and judges memory and tasks; processor time is only
+judged from 10 minutes on, because other programs disturb it.

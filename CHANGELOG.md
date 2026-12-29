@@ -29,6 +29,7 @@ Implements the WOOPSA specification 1.2.1 completely.
   to hear nothing.
 - Pages of the server itself need `allow_origins` or authentication to write if
   the server is reached by a public name
+- Values for `JsonData` must be valid JSON; other text is refused
 - `JsonData` properties are limited to 100 levels when written, 120 when read
 - `WoopsaError::http_status` returns `u16`, also without the feature `server`
 - `match` on `WoopsaErrorType` needs a `_` arm

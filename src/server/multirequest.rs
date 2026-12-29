@@ -199,8 +199,8 @@ fn handle_one(root: &Arc<dyn WoopsaNode>, request: &MultiRequest) -> Result<Valu
     match request.verb.as_str() {
         "read" => handle_read(root, &request.path),
         "meta" => handle_meta(root, &request.path),
-        "write" => handle_write(root, &request.path, request.value.clone()),
-        "invoke" => handle_invoke(root, &request.path, &request.arguments),
+        "write" => handle_write(root, &request.path, request.value.clone(), Source::Json),
+        "invoke" => handle_invoke(root, &request.path, &request.arguments, Source::Json),
         other => Err(WoopsaError::invalid_operation(format!(
             "Invalid MultiRequest verb {other}"
         ))),
@@ -233,6 +233,7 @@ pub(super) fn handle_write(
     root: &Arc<dyn WoopsaNode>,
     path: &str,
     value: Option<Value>,
+    source: Source,
 ) -> Result<Value, WoopsaError> {
     let value = value.ok_or_else(|| {
         WoopsaError::invalid_operation(format!("Write to {path} without a value"))
@@ -248,8 +249,8 @@ pub(super) fn handle_write(
                     "Cannot write a read-only Woopsa property {property}"
                 )));
             }
-            let text = json_to_wire_text(&value, meta.value_type);
-            let checked = WoopsaValue::new_checked(&text, meta.value_type)?;
+            let text = json_to_wire_text(&value, meta.value_type, source);
+            let checked = checked(&text, meta.value_type)?;
             check_depth(&checked, MAX_WRITE_DEPTH)?;
             Ok(value_result(&node.write_property(property, checked)?))
         }
@@ -292,10 +293,34 @@ pub(super) fn check_depth(value: &WoopsaValue, max: usize) -> Result<(), WoopsaE
     Ok(())
 }
 
+/// Where a value comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    /// A field of a form is always a text, which contains the value.
+    Form,
+    /// A part of a `MultiRequest` is JSON itself.
+    Json,
+}
+
+/// The specification: "JSON object, array or any other valid JSON construct".
+fn checked(text: &str, value_type: WoopsaValueType) -> Result<WoopsaValue, WoopsaError> {
+    if value_type == WoopsaValueType::JsonData && !is_json(text) {
+        return Err(WoopsaError::invalid_operation(
+            "The value is not valid JSON, as JsonData has to be",
+        ));
+    }
+    WoopsaValue::new_checked(text, value_type)
+}
+
+fn is_json(text: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+}
+
 /// Checks the arguments of a call and converts them to their declared types.
 pub(super) fn bind_arguments(
     meta: &MethodMeta,
     arguments: &HashMap<String, Value>,
+    source: Source,
 ) -> Result<HashMap<String, WoopsaValue>, WoopsaError> {
     if arguments.len() > meta.argument_infos.len() {
         return Err(WoopsaError::invalid_operation(format!(
@@ -314,11 +339,8 @@ pub(super) fn bind_arguments(
                 ))
             })?
             .clone();
-        let text = json_to_wire_text(&raw, arg.value_type);
-        bound.insert(
-            arg.name.clone(),
-            WoopsaValue::new_checked(&text, arg.value_type)?,
-        );
+        let text = json_to_wire_text(&raw, arg.value_type, source);
+        bound.insert(arg.name.clone(), checked(&text, arg.value_type)?);
     }
     Ok(bound)
 }
@@ -327,13 +349,14 @@ pub(super) fn handle_invoke(
     root: &Arc<dyn WoopsaNode>,
     path: &str,
     arguments: &HashMap<String, Value>,
+    source: Source,
 ) -> Result<Value, WoopsaError> {
     match resolve(root, path)? {
         Resolved::Method { node, method } => {
             let meta = node
                 .method_meta(method)
                 .ok_or_else(|| WoopsaError::not_found(path.to_string()))?;
-            let bound = bind_arguments(&meta, arguments)?;
+            let bound = bind_arguments(&meta, arguments, source)?;
             let result = node.invoke_method(method, &bound)?;
             // void methods return no data: a bare `null`, without an envelope
             if result.value_type() == WoopsaValueType::Null {
@@ -349,9 +372,16 @@ pub(super) fn handle_invoke(
 
 /// Convert a raw JSON payload into the wire text for the given Woopsa type
 /// (mirrors the C# `DeserializedJsonToWoopsaValue` semantics).
-fn json_to_wire_text(value: &Value, value_type: WoopsaValueType) -> String {
+fn json_to_wire_text(value: &Value, value_type: WoopsaValueType, source: Source) -> String {
     match value {
+        // Embedded, it is JSON as text, as the C# client sends it, or just a text.
+        Value::String(s)
+            if value_type == WoopsaValueType::JsonData && source == Source::Json && !is_json(s) =>
+        {
+            value.to_string()
+        }
         Value::String(s) => s.clone(),
+        Value::Null if value_type == WoopsaValueType::JsonData => "null".into(),
         Value::Number(_) => value.to_string(),
         Value::Bool(_) => {
             if value.as_bool().unwrap_or(false) {
@@ -361,10 +391,7 @@ fn json_to_wire_text(value: &Value, value_type: WoopsaValueType) -> String {
             }
         }
         Value::Null => String::new(),
-        other => {
-            let _ = value_type;
-            other.to_string()
-        }
+        other => other.to_string(),
     }
 }
 
@@ -432,19 +459,35 @@ mod tests {
     #[test]
     fn wire_text_conversion() {
         assert_eq!(
-            json_to_wire_text(&serde_json::json!(25.5), WoopsaValueType::Real),
+            json_to_wire_text(
+                &serde_json::json!(25.5),
+                WoopsaValueType::Real,
+                Source::Json
+            ),
             "25.5"
         );
         assert_eq!(
-            json_to_wire_text(&serde_json::json!(true), WoopsaValueType::Logical),
+            json_to_wire_text(
+                &serde_json::json!(true),
+                WoopsaValueType::Logical,
+                Source::Json
+            ),
             "true"
         );
         assert_eq!(
-            json_to_wire_text(&serde_json::json!("Geneva"), WoopsaValueType::Text),
+            json_to_wire_text(
+                &serde_json::json!("Geneva"),
+                WoopsaValueType::Text,
+                Source::Json
+            ),
             "Geneva"
         );
         assert_eq!(
-            json_to_wire_text(&serde_json::Value::Null, WoopsaValueType::Null),
+            json_to_wire_text(
+                &serde_json::Value::Null,
+                WoopsaValueType::Null,
+                Source::Json
+            ),
             ""
         );
     }

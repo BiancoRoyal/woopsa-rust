@@ -9,8 +9,8 @@
 //! ```
 //!
 //! Then open in your browser:
-//! - `http://localhost:8080/woopsa/meta` — object structure
-//! - `http://localhost:8080/woopsa/read/WeatherStation/Temperature`
+//! - `http://localhost:8081/woopsa/meta` — object structure
+//! - `http://localhost:8081/woopsa/read/WeatherStation/Temperature`
 //!
 //! `WOOPSA_USER` and `WOOPSA_PASS` require HTTP Basic authentication. With the
 //! feature `tls`, `WOOPSA_CA_FILE=<file>` serves HTTPS with a self-signed

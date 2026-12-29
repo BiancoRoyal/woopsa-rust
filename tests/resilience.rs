@@ -643,48 +643,137 @@ async fn destructors_do_not_run_with_the_lock_held() {
     assert!(blocked < 500 * MS);
 }
 
-/// A batch with many unknown subscription ids:
-#[test]
-fn unknown_subscription_ids_do_not_block_the_runtime() {
-    let mut worst = Duration::ZERO;
-    {
-        let n = 400_000;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let elapsed = runtime.block_on(async {
-            let entries: Vec<String> = (10..n + 10)
-                .map(|i| format!(r#"{{"SubscriptionId":{i}}}"#))
-                .collect();
-            let batch = http(
-                "200 OK",
-                &format!(r#"{{"Value":[{}],"Type":"JsonData"}}"#, entries.join(",")),
-            );
-            let base = fake(move |r| {
-                Some(if r.contains("/WaitNotification") {
-                    batch.clone()
-                } else {
-                    http("200 OK", r#"{"Value":1,"Type":"Integer"}"#)
-                })
-            })
-            .await;
-            let client = WoopsaClient::new(base)
-                .unwrap()
-                .with_request_timeout(Duration::from_secs(1));
-            let mut channel = SubscriptionChannel::create(&client, 5).await.unwrap();
+/// Longest time for which the only worker of this runtime was not available
+/// during `work`.
+async fn longest_stall<T>(work: impl Future<Output = T>) -> (Duration, T) {
+    let longest = Arc::new(Mutex::new(Duration::ZERO));
+    let l = longest.clone();
+    let ticker = tokio::spawn(async move {
+        loop {
             let started = Instant::now();
-            let _ =
-                tokio::time::timeout(Duration::from_secs(1), channel.wait_notifications()).await;
-            started.elapsed()
-        });
-        worst = worst.max(elapsed);
-    }
-    assert!(
-        worst < Duration::from_secs(2),
-        "{worst:?} although both limits are 1 s"
+            tokio::time::sleep(5 * MS).await;
+            let mut longest = l.lock().unwrap();
+            *longest = longest.max(started.elapsed());
+        }
+    });
+    tokio::time::sleep(20 * MS).await;
+    let result = work.await;
+    tokio::time::sleep(20 * MS).await;
+    ticker.abort();
+    let longest = *longest.lock().unwrap();
+    (longest, result)
+}
+
+/// Neither masses of unknown ids nor any other large answer may stop the other
+/// tasks of the program, and time limits must hold.
+#[test]
+fn large_answers_do_not_block_the_runtime() {
+    let entries: Vec<String> = (10..400_010)
+        .map(|i| format!(r#"{{"SubscriptionId":{i}}}"#))
+        .collect();
+    let large = format!("[{}]", entries.join(","));
+    let batch = json(&large, "JsonData");
+    let elsewhere = tokio::runtime::Runtime::new().unwrap();
+    let base = elsewhere.block_on(fake(move |request| {
+        Some(
+            if ["/WaitNotification", "/Large", "/MultiRequest"]
+                .iter()
+                .any(|path| request.contains(path))
+            {
+                batch.clone()
+            } else {
+                json("1", "Integer")
+            },
+        )
+    }));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let client = WoopsaClient::new(base).unwrap();
+        let mut channel = SubscriptionChannel::create(&client, 5).await.unwrap();
+        let started = Instant::now();
+        let (stall, _) = longest_stall(tokio::time::timeout(
+            Duration::from_secs(1),
+            channel.wait_notifications(),
+        ))
+        .await;
+        assert!(stall < 300 * MS, "unknown ids: {stall:?}");
+        assert!(started.elapsed() < 1500 * MS, "{:?}", started.elapsed());
+
+        let (stall, value) = longest_stall(client.read("Large")).await;
+        assert_eq!(value.unwrap().as_text().len(), large.len());
+        assert!(stall < 300 * MS, "read: {stall:?}");
+        let requests = serde_json::json!([{"Id": 1, "Verb": "read", "Path": "/Large"}]);
+        let large = client.clone();
+        let (stall, answers) = longest_stall(large.multi_request(requests)).await;
+        assert_eq!(answers.unwrap().len(), 400_000);
+        assert!(stall < 300 * MS, "MultiRequest: {stall:?}");
+    });
+}
+
+/// "JsonData: JSON object, array or any other valid JSON construct."
+#[tokio::test]
+async fn text_that_is_not_json_is_refused() {
+    let written = Arc::new(Mutex::new(WoopsaValue::from_json_value(0.into()).unwrap()));
+    let (r, w) = (written.clone(), written.clone());
+    let mut root = WoopsaObject::root();
+    root.add_property(
+        "Recipe",
+        Type::JsonData,
+        Box::new(move || r.lock().unwrap().clone()),
+        Box::new(move |v| {
+            *w.lock().unwrap() = v.clone();
+            Ok(v)
+        }),
     );
+    let argument = woopsa::node::ArgumentInfo {
+        name: "Data".into(),
+        value_type: Type::JsonData,
+    };
+    root.add_method(
+        "Echo",
+        Type::JsonData,
+        vec![argument],
+        Arc::new(|arguments: &HashMap<String, WoopsaValue>| Ok(arguments["Data"].clone())),
+    );
+    let (base, _server) = start(root).await;
+    let client = WoopsaClient::new(base).unwrap();
+    for text in ["", "{", "abc", "[1,]", "{} {}", "NaN", "'a'"] {
+        let value = WoopsaValue::new_unchecked(text, Type::JsonData);
+        let error = client.write("Recipe", &value).await.unwrap_err();
+        assert!(
+            matches!(error, WoopsaError::InvalidOperation(_)),
+            "{text}: {error}"
+        );
+        let arguments = HashMap::from([("Data".to_string(), value)]);
+        let error = client.invoke("Echo", &arguments).await.unwrap_err();
+        assert!(
+            matches!(error, WoopsaError::InvalidOperation(_)),
+            "{text}: {error}"
+        );
+    }
+    assert_eq!(written.lock().unwrap().as_text(), "0");
+    // Embedded, a value is JSON already; JSON as text is accepted, too.
+    for (sent, expected) in [
+        (serde_json::json!("abc"), serde_json::json!("abc")),
+        (serde_json::json!(null), serde_json::json!(null)),
+        (
+            serde_json::json!({"a": [1, "ü"]}),
+            serde_json::json!({"a": [1, "ü"]}),
+        ),
+        (serde_json::json!("{\"a\":1}"), serde_json::json!({"a": 1})),
+    ] {
+        let request = serde_json::json!([
+            {"Id": 1, "Verb": "write", "Path": "/Recipe", "Value": sent},
+            {"Id": 2, "Verb": "invoke", "Path": "/Echo", "Arguments": {"Data": sent}},
+        ]);
+        let answers = client.multi_request(request).await.unwrap();
+        assert_eq!(answers[0]["Result"]["Value"], expected, "{answers:?}");
+        assert_eq!(answers[1]["Result"]["Value"], expected, "{answers:?}");
+        assert_eq!(written.lock().unwrap().as_json().unwrap(), expected);
+    }
 }
 
 fn nested(levels: usize) -> String {
