@@ -213,20 +213,24 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// Longer times are as good as "never", and would overflow the clock of hyper.
+const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(10 * 365 * 24 * 3600);
+
 fn with_limits<Address: axum_server::Address, Acceptor>(
     mut server: axum_server::Server<Address, Acceptor>,
     limits: &ServerLimits,
 ) -> (axum_server::Server<Address, Acceptor>, StopOnDrop) {
     let control = axum_server::Control::new();
+    let header_timeout = limits.header_timeout.min(MAX_TIME);
     server
         .http_builder()
         .http1()
-        .header_read_timeout(limits.header_timeout);
+        .header_read_timeout(header_timeout);
     // With HTTP/2 a single connection could hold a hundred unread answers
     // without ever stalling, which `Connection` could not notice.
     let server = server
         .http1_only()
-        .first_request_timeout(limits.header_timeout)
+        .first_request_timeout(header_timeout)
         .handle(axum_server::Handle::with_control(control.clone()));
     (server, StopOnDrop(control))
 }

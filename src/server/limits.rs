@@ -16,7 +16,7 @@ use std::time::Duration;
 /// limits.max_connections_per_address = 20;
 /// ```
 ///
-/// A limit of 0 refuses everything. The file `docs/LIMITS.md` suggests values
+/// `Duration::MAX` means no limit. The file `docs/LIMITS.md` suggests values
 /// and gives the reasons.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -28,11 +28,14 @@ pub struct ServerLimits {
     pub max_connections: usize,
     /// The same for each IP address, so that a single client cannot take the
     /// connections of all others. Behind a reverse proxy all clients have the
-    /// same address. Default: 10 000.
+    /// same address. With IPv6 a computer can have many addresses, then only
+    /// `max_connections` holds. Default: 10 000.
     pub max_connections_per_address: usize,
     /// How long a client may take to send the header of its next request;
     /// connections without use are closed then, too. A TLS handshake has the
-    /// same time, but at most 10 s. Default: 30 s.
+    /// same time, but at most 10 s. Must be longer than clients keep unused
+    /// connections, for `WoopsaClient` 15 s, or some of their commands fail.
+    /// Default: 30 s.
     pub header_timeout: Duration,
     /// How long a client may take to send the body of a request. Default: 60 s.
     pub body_timeout: Duration,

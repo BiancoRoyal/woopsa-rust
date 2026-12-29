@@ -1185,3 +1185,24 @@ fn the_size_of_all_job_orders_can_be_set() {
     assert_eq!(store(&"b".repeat(500)), ReturnStatus::UNABLE_TO_ACCEPT);
     assert!(store("c").is_success());
 }
+
+/// "No limit" must not overflow any clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_can_be_as_large_as_possible() {
+    let mut limits = ServerLimits::default();
+    limits.max_connections = usize::MAX;
+    limits.max_connections_per_address = usize::MAX;
+    limits.max_request_size = usize::MAX;
+    limits.header_timeout = Duration::MAX;
+    limits.body_timeout = Duration::MAX;
+    limits.write_timeout = Duration::MAX;
+    let mut root = WoopsaObject::root();
+    root.add_property("Text", Type::Text, Box::new(|| "x".into()), Box::new(Ok));
+    let (_s, router) = build_router(root, SubscriptionConfig::default(), true, true);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/woopsa", listener.local_addr().unwrap());
+    let _server = tokio::spawn(async move { serve_http_with(listener, router, &limits).await });
+    let client = WoopsaClient::new(base).unwrap();
+    client.write("Text", &"y".into()).await.unwrap();
+    assert_eq!(client.read("Text").await.unwrap().as_text(), "x");
+}
