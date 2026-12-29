@@ -166,8 +166,7 @@ mod tests {
 
     #[test]
     fn timestamped_value_includes_time_stamp() {
-        use chrono::Utc;
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let v: WoopsaValue = 1.into();
         let v = v.with_timestamp(now);
         let json = value_result(&v);

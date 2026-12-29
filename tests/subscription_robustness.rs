@@ -55,7 +55,7 @@ async fn spawn(config: SubscriptionConfig) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+        let _ = woopsa::server::serve_http(listener, router).await;
     });
     Server {
         base: format!("http://{addr}/woopsa"),
@@ -67,9 +67,10 @@ async fn spawn(config: SubscriptionConfig) -> Server {
 }
 
 fn fast() -> SubscriptionConfig {
-    SubscriptionConfig {
-        wait_notification_timeout: Duration::from_millis(300),
-        ..SubscriptionConfig::default()
+    {
+        let mut config = SubscriptionConfig::default();
+        config.wait_notification_timeout = Duration::from_millis(300);
+        config
     }
 }
 
@@ -169,10 +170,11 @@ async fn unregister_stops_sampling_and_discards_pending() {
 
 #[tokio::test]
 async fn idle_channel_expires_even_while_values_change() {
-    let server = spawn(SubscriptionConfig {
-        channel_lifetime: Duration::from_millis(200),
-        channel_lifetime_check_interval: Duration::from_millis(30),
-        ..fast()
+    let server = spawn({
+        let mut config = fast();
+        config.channel_lifetime = Duration::from_millis(200);
+        config.channel_lifetime_check_interval = Duration::from_millis(30);
+        config
     })
     .await;
     let ch = server.channel(1000).await;
@@ -291,15 +293,17 @@ async fn panicking_getter_does_not_take_the_service_down() {
     let (status, _) = server.register(ch, "Device/Level", "0.01", "0.01").await;
     assert_eq!(status, 200);
     let (status, body) = server.wait(ch, 0).await;
-    assert_eq!((status, ids(&body).len()), (200, 1));
+    // One of them tells that there is no value.
+    assert_eq!((status, ids(&body).len()), (200, 2));
 }
 
 /// Single-threaded runtime: a blocking wait on the worker stalls everything.
 #[tokio::test(flavor = "current_thread")]
 async fn embedded_wait_does_not_block_other_requests() {
-    let server = spawn(SubscriptionConfig {
-        wait_notification_timeout: Duration::from_secs(2),
-        ..SubscriptionConfig::default()
+    let server = spawn({
+        let mut config = SubscriptionConfig::default();
+        config.wait_notification_timeout = Duration::from_secs(2);
+        config
     })
     .await;
     let ch = server.channel(10).await;
@@ -325,10 +329,10 @@ fn registering_outside_a_runtime_is_an_error() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let server = runtime.block_on(spawn(fast()));
     let service = &server.state.subscription;
-    let ch = service.create_channel(5);
+    let ch = service.create_channel(5).unwrap();
     let interval = Duration::from_millis(10);
     let result = service.register(ch, "Device/Level", interval, interval);
     assert!(matches!(result, Err(WoopsaError::Other(_))));
     // … and leaves the service usable
-    assert!(service.wait_notification_blocking(ch, 0).is_ok());
+    assert!(service.poll_notifications(ch, 0).is_ok());
 }

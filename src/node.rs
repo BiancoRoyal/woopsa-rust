@@ -5,7 +5,7 @@
 //! flat JSON exists and only objects are ever instantiated. In Rust the whole
 //! hierarchy therefore collapses into **one trait**: name, items, properties and
 //! methods, all addressed by name. A parent/`Owner` back-reference is not needed —
-//! paths are resolved top-down from the root (see [`crate::server`]).
+//! paths are resolved top-down from the root (see `woopsa::server`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,7 +46,10 @@ pub struct MethodMeta {
 
 /// Type of a property getter closure.
 pub type Getter = Box<dyn Fn() -> WoopsaValue + Send + Sync>;
-/// Type of a property setter closure.
+/// Type of a property getter closure that may have no value to return.
+pub type FallibleGetter = Box<dyn Fn() -> Result<WoopsaValue, WoopsaError> + Send + Sync>;
+/// Type of a property setter closure. Returns the value that was applied, e.g.
+/// the clamped one: the client receives it as the answer to `write`.
 pub type Setter = Box<dyn Fn(WoopsaValue) -> Result<WoopsaValue, WoopsaError> + Send + Sync>;
 
 /// The collapsed WOOPSA object-model contract.

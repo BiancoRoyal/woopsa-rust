@@ -15,7 +15,10 @@
 //! Exit codes: 0 = green, 1 = failed checks, 2 = unreachable.
 //!
 //! Usage:
-//!   cargo run --bin woopsa-ctt --features client -- <server-url>
+//!   cargo run --bin woopsa-ctt --features client -- SERVER-URL
+//!
+//! Environment: `WOOPSA_USER` and `WOOPSA_PASS` for HTTP Basic authentication,
+//! `WOOPSA_CA_FILE` (PEM) for the CA or self-signed certificate of the server.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -69,6 +72,8 @@ impl Ctt {
 struct Discovery {
     object: Option<String>,
     read_prop: Option<String>,
+    /// writable and of type Real
+    real_prop: Option<String>,
     write_prop: Option<String>,
     method: Option<String>,
 }
@@ -77,6 +82,7 @@ async fn discover(client: &WoopsaClient) -> Discovery {
     let mut discovery = Discovery {
         object: None,
         read_prop: None,
+        real_prop: None,
         write_prop: None,
         method: None,
     };
@@ -111,6 +117,14 @@ async fn discover(client: &WoopsaClient) -> Discovery {
                     .or_else(|| props.first());
                 if let Some(p) = pick.and_then(|p| p.get("Name")).and_then(Value::as_str) {
                     discovery.read_prop = Some(join(p));
+                }
+            }
+            if discovery.real_prop.is_none() {
+                let pick = props
+                    .iter()
+                    .find(|p| p["ReadOnly"] == false && p["Type"] == "Real");
+                if let Some(name) = pick.and_then(|p| p["Name"].as_str()) {
+                    discovery.real_prop = Some(join(name));
                 }
             }
             if discovery.write_prop.is_none() {
@@ -153,6 +167,15 @@ async fn discover(client: &WoopsaClient) -> Discovery {
     discovery
 }
 
+/// Client for `url`; trusts the certificates in the file `WOOPSA_CA_FILE`.
+fn anonymous_client(url: &str) -> Result<WoopsaClient, WoopsaError> {
+    let client = WoopsaClient::new(url)?.with_request_timeout(Duration::from_secs(10));
+    match std::env::var_os("WOOPSA_CA_FILE") {
+        Some(file) => client.with_root_certificate(&std::fs::read(file)?),
+        None => Ok(client),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let url = std::env::args()
@@ -164,12 +187,26 @@ async fn main() {
 
     // Guard every request: some servers (e.g. the idle JS reference) hold
     // WaitNotification long-polls indefinitely; the CTT must stay in control.
-    let client = match WoopsaClient::new(&url) {
-        Ok(c) => c.with_request_timeout(Duration::from_secs(10)),
+    let anonymous = match anonymous_client(&url) {
+        Ok(client) => client,
         Err(e) => {
             eprintln!("cannot build client: {e}");
             std::process::exit(2);
         }
+    };
+    let credentials = std::env::var("WOOPSA_USER").ok().map(|user| {
+        let password = std::env::var("WOOPSA_PASS").unwrap_or_default();
+        (user, password)
+    });
+    let client = match &credentials {
+        Some((user, password)) => match anonymous.clone().with_credentials(user, password) {
+            Ok(client) => client,
+            Err(e) => {
+                eprintln!("cannot set credentials: {e}");
+                std::process::exit(2);
+            }
+        },
+        None => anonymous.clone(),
     };
 
     let mut ctt = Ctt {
@@ -179,6 +216,27 @@ async fn main() {
 
     // -- 1. Reachability & root meta --------------------------------------
     println!("\n== 1. Reachability & root meta ==");
+
+    if let Some((user, password)) = &credentials {
+        let wrong = anonymous
+            .clone()
+            .with_credentials(user, &format!("{password}x"));
+        let attempts = [
+            ("request without credentials → 401", Ok(anonymous.clone())),
+            ("request with wrong password → 401", wrong),
+        ];
+        for (name, attempt) in attempts {
+            match attempt
+                .expect("the user name was accepted before")
+                .meta("")
+                .await
+            {
+                Err(WoopsaError::Unauthorized(_)) => ctt.pass(name),
+                Err(e) => ctt.fail(name, e),
+                Ok(_) => ctt.fail(name, "the server answered"),
+            }
+        }
+    }
     let root = match client.meta("").await {
         Ok(m) => m,
         Err(e) => {
@@ -321,6 +379,8 @@ async fn main() {
     let res = client.read("/woopsa-ctt-missing-path").await;
     ctt.expect_not_found("read unknown path → 404 class", &res);
 
+    check_error_response(&mut ctt, &url, &credentials).await;
+
     // writing a value that does not parse as the declared type → 400 class
     if let Some(p) = &discovery.write_prop {
         let current = client.read(p).await.unwrap_or(WoopsaValue::null());
@@ -354,13 +414,17 @@ async fn main() {
     // -- 4. Envelope ----------------------------------------------------------
     println!("\n== 4. Value envelope ==");
     if let Some(p) = &discovery.read_prop {
-        // reading through the typed client validates envelope + Type field
+        // the typed client rejects a value that contradicts its Type field
         match client.read(p).await {
             Ok(_) => ctt.pass("read yields typed value (envelope parsed)"),
             Err(e) => ctt.fail("envelope parse", e),
         }
     } else {
         ctt.skip("envelope", "no property");
+    }
+    match &discovery.real_prop {
+        Some(p) => check_reals(&mut ctt, &client, p).await,
+        None => ctt.skip(REALS, "no writable Real property"),
     }
 
     // -- 5. MultiRequest -------------------------------------------------------
@@ -384,8 +448,16 @@ async fn main() {
                 ctt.fail("MultiRequest result shape", format!("{results:?}"));
             }
         }
-        Err(WoopsaError::NotFound(_)) | Err(WoopsaError::InvalidOperation(_)) => {
+        Err(_) if !lists(&root, "Methods", "MultiRequest") => {
             ctt.skip("MultiRequest", "not offered (optional per spec)");
+        }
+        // Reference deviation: the npm package 1.1.9 is older than the
+        // specification 1.2 and reads the field `Action` instead of `Verb`.
+        Err(WoopsaError::InvalidOperation(message)) if message.contains("action undefined") => {
+            ctt.skip(
+                "MultiRequest",
+                "server expects `Action` instead of `Verb` (JS npm package)",
+            );
         }
         Err(e) => ctt.fail("MultiRequest", e),
     }
@@ -401,7 +473,9 @@ async fn main() {
         .or_else(|| discovery.read_prop.clone());
     if let Some(watch) = &watch {
         match SubscriptionChannel::create(&client, 10).await {
-            Ok(mut channel) => {
+            Ok(channel) => {
+                // Report a server that does not answer instead of retrying.
+                let mut channel = channel.with_reconnect_timeout(Duration::ZERO);
                 ctt.pass("CreateSubscriptionChannel");
                 match channel
                     .register(watch, Duration::from_millis(20), Duration::from_millis(20))
@@ -484,7 +558,7 @@ async fn main() {
                             // WaitNotification long-polls open beyond its
                             // documented 5 s timeout — documented in
                             // docs/COMPATIBILITY.md. Classify as SKIP.
-                            Err(WoopsaError::Other(msg)) if msg.contains("HTTP request failed") => {
+                            Err(e) if is_timeout(&e) => {
                                 ctt.skip(
                                     "WaitNotification initial value",
                                     "server did not answer within long-poll window (JS reference deviation)",
@@ -496,7 +570,7 @@ async fn main() {
                     Err(e) => ctt.fail("RegisterSubscription", e),
                 }
             }
-            Err(WoopsaError::NotFound(_)) | Err(WoopsaError::InvalidOperation(_)) => {
+            Err(_) if !lists(&root, "Items", "SubscriptionService") => {
                 ctt.skip("SubscriptionService", "not offered (optional per spec)");
             }
             Err(e) => ctt.fail("CreateSubscriptionChannel", e),
@@ -536,9 +610,80 @@ async fn service_call(
         .await
 }
 
-/// The request never got an HTTP answer (dropped connection, timeout).
-fn is_transport_error(error: &WoopsaError) -> bool {
-    matches!(error, WoopsaError::Other(msg) if msg.contains("HTTP request failed"))
+/// The server accepted the request but did not answer in time.
+fn is_timeout(error: &WoopsaError) -> bool {
+    matches!(error, WoopsaError::Connection(message) if message.contains("timed out"))
+}
+
+const REALS: &str = "Real values keep every digit on write and read";
+
+/// Numbers with 16 and 17 digits, which careless JSON parsers alter.
+async fn check_reals(ctt: &mut Ctt, client: &WoopsaClient, path: &str) {
+    let original = client.read(path).await;
+    let mut outcome = Ok(());
+    for number in [0.1, -943.3050469559873, 2.2790121708605243e+274, 5e-324] {
+        let sent = WoopsaValue::from(number);
+        let exact = |v: WoopsaValue| v.as_f64().is_ok_and(|v| v.to_bits() == number.to_bits());
+        for (verb, result) in [
+            ("write", client.write(path, &sent).await),
+            ("read", client.read(path).await),
+        ] {
+            match result {
+                Ok(value) if exact(value.clone()) => {}
+                other => outcome = Err(format!("{verb} {number:e}: {other:?}")),
+            }
+        }
+    }
+    if let Ok(original) = original {
+        let _ = client.write(path, &original).await;
+    }
+    match outcome {
+        Ok(()) => ctt.pass(REALS),
+        Err(detail) => ctt.fail(REALS, detail),
+    }
+}
+
+/// The error object of the specification, looked at without the client library.
+async fn check_error_response(ctt: &mut Ctt, url: &str, credentials: &Option<(String, String)>) {
+    const NAME: &str = "404 carries a JSON error object";
+    let request = async {
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+        if let Some(file) = std::env::var_os("WOOPSA_CA_FILE") {
+            let pem = std::fs::read(file)?;
+            builder = builder.tls_certs_only(reqwest::Certificate::from_pem_bundle(&pem)?);
+        }
+        let url = format!("{}/read/woopsa-ctt-missing-path", url.trim_end_matches('/'));
+        let mut request = builder.build()?.get(url);
+        if let Some((user, password)) = credentials {
+            request = request.basic_auth(user, Some(password));
+        }
+        let response = request.send().await?;
+        let status = response.status().as_u16();
+        Ok::<_, Box<dyn std::error::Error>>((status, response.text().await?))
+    };
+    match request.await {
+        Ok((404, body)) => {
+            let error: Value = serde_json::from_str(&body).unwrap_or_default();
+            let complete = error["Error"] == true
+                && error["Message"].is_string()
+                && error["Type"] == "WoopsaNotFoundException";
+            if complete {
+                ctt.pass(NAME);
+            } else {
+                ctt.fail(NAME, body);
+            }
+        }
+        Ok((status, body)) => ctt.fail(NAME, format!("HTTP {status}: {body}")),
+        Err(e) => ctt.fail(NAME, e),
+    }
+}
+
+/// Whether the root metadata lists `name`, either as a string or as an object.
+fn lists(root: &Value, kind: &str, name: &str) -> bool {
+    let named = |entry: &Value| entry == name || entry["Name"] == name;
+    root[kind]
+        .as_array()
+        .is_some_and(|all| all.iter().any(named))
 }
 
 /// Delivery guarantees the reference servers give beyond the happy path. Uses
@@ -547,6 +692,8 @@ async fn check_subscription_reliability(client: &WoopsaClient, ctt: &mut Ctt, wa
     use WoopsaValueType::{Integer, TimeSpan, WoopsaLink};
     const REDELIVERY: &str = "unacknowledged notifications are delivered again";
     const LOSS: &str = "loss is reported until acknowledged with id 0";
+    const UNDELIVERED: &str = "undelivered ids acknowledge nothing";
+    const UNREGISTER: &str = "UnregisterSubscription reports success once";
     const HOSTILE: &str = "non-finite interval is answered";
     const STALL: &str = "server did not answer within long-poll window (JS reference deviation)";
 
@@ -579,11 +726,39 @@ async fn check_subscription_reliability(client: &WoopsaClient, ctt: &mut Ctt, wa
         return;
     };
 
-    let _ = register(&channel, "0.02").await;
+    let registered = register(&channel, "0.02").await;
+    match wait(&channel, "999999999").await {
+        Ok(Some(_)) => ctt.pass(UNDELIVERED),
+        Ok(None) => {
+            ctt.skip(
+                UNDELIVERED,
+                "server deletes unseen notifications (C# reference deviation)",
+            );
+            let _ = register(&channel, "0.02").await;
+        }
+        Err(e) if is_timeout(&e) => ctt.skip(UNDELIVERED, STALL),
+        Err(e) => ctt.fail(UNDELIVERED, e),
+    }
     match (wait(&channel, "0").await, wait(&channel, "0").await) {
         (Ok(Some(first)), Ok(Some(again))) if first == again => ctt.pass(REDELIVERY),
-        (Err(e), _) | (_, Err(e)) if is_transport_error(&e) => ctt.skip(REDELIVERY, STALL),
+        (Err(e), _) | (_, Err(e)) if is_timeout(&e) => ctt.skip(REDELIVERY, STALL),
         other => ctt.fail(REDELIVERY, format!("first ids: {other:?}")),
+    }
+
+    if let Ok(id) = registered {
+        let args = [
+            ("SubscriptionChannel", channel.as_str(), Integer),
+            ("SubscriptionId", id.as_text(), Integer),
+        ];
+        let first = service_call(client, "UnregisterSubscription", &args).await;
+        let second = service_call(client, "UnregisterSubscription", &args).await;
+        match (
+            first.and_then(|v| v.as_logical()),
+            second.and_then(|v| v.as_logical()),
+        ) {
+            (Ok(true), Ok(false)) => ctt.pass(UNREGISTER),
+            other => ctt.fail(UNREGISTER, format!("{other:?}")),
+        }
     }
 
     // queue size 1: several initial values overflow it
@@ -596,17 +771,17 @@ async fn check_subscription_reliability(client: &WoopsaClient, ctt: &mut Ctt, wa
         (Err(WoopsaError::NotificationsLost(_)), Err(WoopsaError::NotificationsLost(_))) => {
             match wait(&small, "0").await {
                 Ok(_) => ctt.pass(LOSS),
-                Err(e) if is_transport_error(&e) => ctt.skip(LOSS, STALL),
+                Err(e) if is_timeout(&e) => ctt.skip(LOSS, STALL),
                 Err(e) => ctt.fail(LOSS, e),
             }
         }
-        (Err(e), _) | (_, Err(e)) if is_transport_error(&e) => ctt.skip(LOSS, STALL),
+        (Err(e), _) | (_, Err(e)) if is_timeout(&e) => ctt.skip(LOSS, STALL),
         other => ctt.fail(LOSS, format!("{other:?}")),
     }
 
     // any answer will do, a dropped connection means the handler crashed
     match register(&channel, "NaN").await {
-        Err(e) if is_transport_error(&e) => ctt.fail(HOSTILE, e),
+        Err(e @ WoopsaError::Connection(_)) => ctt.fail(HOSTILE, e),
         _ => ctt.pass(HOSTILE),
     }
 }

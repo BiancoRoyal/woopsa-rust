@@ -6,13 +6,14 @@
 //! against a socket that records what was sent.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use woopsa::client::WoopsaClient;
+use woopsa::client::{SubscriptionChannel, WoopsaClient};
 use woopsa::node::ArgumentInfo;
 use woopsa::object::WoopsaObject;
 use woopsa::server::{SubscriptionConfig, build_router};
@@ -138,15 +139,13 @@ async fn serve_with(config: SubscriptionConfig, subscriptions: bool, multi: bool
     let (_state, router) = build_router(tree(), config, subscriptions, multi);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await });
+    tokio::spawn(async move { woopsa::server::serve_http(listener, router).await });
     format!("http://{addr}/woopsa")
 }
 
 async fn serve() -> String {
-    let config = SubscriptionConfig {
-        wait_notification_timeout: WAIT_TIMEOUT,
-        ..SubscriptionConfig::default()
-    };
+    let mut config = SubscriptionConfig::default();
+    config.wait_notification_timeout = WAIT_TIMEOUT;
     serve_with(config, true, true).await
 }
 
@@ -318,6 +317,31 @@ mod transport {
         );
     }
 
+    /// "Only the GET and POST methods are used." — each verb with its own one.
+    #[tokio::test]
+    async fn other_http_methods_are_rejected() {
+        let base = serve().await;
+        for (method, path) in [
+            ("GET", "/write/Tank/Level"),
+            ("GET", "/invoke/Tank/Drain"),
+            ("POST", "/read/Tank/Level"),
+            ("POST", "/meta/Tank"),
+            ("PUT", "/write/Tank/Level"),
+            ("DELETE", "/read/Tank/Level"),
+        ] {
+            let request = reqwest::Client::new()
+                .request(method.parse().unwrap(), format!("{base}{path}"))
+                .form(&[("value", "9")]);
+            let (status, body) = decode(request.send().await.unwrap()).await;
+            assert_eq!(
+                (status, &body["Error"]),
+                (404, &json!(true)),
+                "{method} {path}"
+            );
+        }
+        assert_eq!(get(&base, "/read/Tank/Level").await.1["Value"], 1.5);
+    }
+
     /// "requests are made using POST and the HTTP Content-Type must be
     /// application/x-www-form-urlencoded."
     #[tokio::test]
@@ -414,13 +438,37 @@ mod serialization {
             "2026-12-28T10:20Z",
             "2026-12-28T10:20:30Z",
             "2026-12-28T10:20:30.456+02:00",
+            "2026",
+            "2026-12",
+            "2026-12-28T10:20",
+            "2026-12-28T24:00:00.000Z",
+            "+002026-12-28T10:20:30Z",
         ] {
             let (status, body) = post(&base, "/write/Types/DateTime", &[("value", text)]).await;
             assert_eq!((status, &body["Value"]), (200, &json!(text)));
             let value = WoopsaValue::new_checked(text, WoopsaValueType::DateTime).unwrap();
             assert!(value.as_datetime().is_ok(), "{text}");
         }
-        for text in ["28.12.2026", "2026-13-01", "yesterday", ""] {
+        let instant = |text: &str| {
+            WoopsaValue::new_checked(text, WoopsaValueType::DateTime)
+                .and_then(|value| value.as_datetime())
+                .unwrap()
+        };
+        assert_eq!(instant("2026"), instant("2026-01-01T00:00:00Z"));
+        assert_eq!(instant("2026-12-28T24:00Z"), instant("2026-12-29"));
+        assert_eq!(instant("+002026-12"), instant("2026-12-01"));
+        assert_eq!(
+            instant("2026-12-28T10:20+02:00"),
+            instant("2026-12-28T08:20Z")
+        );
+        let rejected = [
+            "28.12.2026",
+            "2026-13-01",
+            "2026-12-28T24:01Z",
+            "yesterday",
+            "",
+        ];
+        for text in rejected {
             let written = post(&base, "/write/Types/DateTime", &[("value", text)]).await;
             assert_eq!(written.0, 400, "{text}");
         }
@@ -561,6 +609,34 @@ mod verbs_read_write_invoke {
         assert_eq!(get(&base, "/read/Tank/Level").await.1["Value"], 2.25);
     }
 
+    /// Changed in 1.2.1: "The last applied value" — which is not the sent one if
+    /// the property adjusts it.
+    #[tokio::test]
+    async fn write_replies_with_the_applied_value() {
+        let percent = Arc::new(AtomicI64::new(7));
+        let reader = Arc::clone(&percent);
+        let mut root = WoopsaObject::root();
+        root.add_property(
+            "Percent",
+            WoopsaValueType::Integer,
+            Box::new(move || reader.load(Ordering::SeqCst).into()),
+            Box::new(move |v| {
+                percent.store(v.as_i64()?.clamp(0, 100), Ordering::SeqCst);
+                Ok(percent.load(Ordering::SeqCst).into())
+            }),
+        );
+        let (_state, router) = build_router(root, SubscriptionConfig::default(), true, true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/woopsa", listener.local_addr().unwrap());
+        tokio::spawn(async move { woopsa::server::serve_http(listener, router).await });
+        let (_, body) = post(&base, "/write/Percent", &[("value", "250")]).await;
+        assert_eq!(body, json!({"Value": 100, "Type": "Integer"}));
+        let client = WoopsaClient::new(&base).unwrap();
+        let applied = client.write("/Percent", &(-5i64).into()).await.unwrap();
+        assert_eq!(applied.as_i64().unwrap(), 0);
+        assert_eq!(client.read("/Percent").await.unwrap(), applied);
+    }
+
     /// "The server replies with the return value of the function".
     #[tokio::test]
     async fn invoke_passes_arguments_and_returns_the_result() {
@@ -694,6 +770,26 @@ mod error_handling {
         let status_line = response.lines().next().unwrap();
         assert!(status_line.contains("valve stuck"), "{status_line}");
         assert!(!response.contains("\r\nInjected:"), "{response}");
+    }
+
+    /// "The user is free to create new error types." — the client keeps the name
+    /// and the message, whatever the HTTP status is.
+    #[tokio::test]
+    async fn the_client_reports_user_defined_error_types() {
+        let answer = || async {
+            let body = json!({"Error": true, "Message": "too hot", "Type": "OvenException"});
+            (axum::http::StatusCode::CONFLICT, axum::Json(body))
+        };
+        let router = axum::Router::new().fallback(answer);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/woopsa", listener.local_addr().unwrap());
+        tokio::spawn(async move { woopsa::server::serve_http(listener, router).await });
+        let error = WoopsaClient::new(&base).unwrap().read("/Oven").await;
+        let text = error.unwrap_err().to_string();
+        assert!(
+            text.contains("OvenException") && text.contains("too hot"),
+            "{text}"
+        );
     }
 
     /// "client libraries must handle these possible situations accordingly."
@@ -835,6 +931,63 @@ mod subscription_service {
         assert_ne!(register(&base, &ch, "/Tank", ("0.1", "0.1")).await.0, 200);
     }
 
+    /// "The complete URL of the server … Can be omitted if the element resides on
+    /// the same server" — so it may also be given, once the server knows it.
+    #[tokio::test]
+    async fn links_to_the_own_server_are_accepted() {
+        let mut config = SubscriptionConfig::default();
+        config.server_urls = vec!["http://plant.example/woopsa".into()];
+        let base = serve_with(config, true, true).await;
+        let ch = channel(&base, "10").await;
+        for link in [
+            "http://plant.example/woopsa#/Tank/Level",
+            "http://Plant.example/woopsa/#/Tank/Level",
+        ] {
+            assert_eq!(register(&base, &ch, link, ("0", "0")).await.0, 200);
+        }
+        assert_eq!(
+            wait(&base, &ch, 0).await.1["Value"][0]["Value"]["Value"],
+            1.5
+        );
+        let other = "http://plant.example/other#/Tank/Level";
+        assert_eq!(register(&base, &ch, other, ("0", "0")).await.0, 400);
+    }
+
+    /// "a unique numerical identifier for this Subscription Channel".
+    #[tokio::test]
+    async fn channels_are_unique_and_independent() {
+        let base = serve().await;
+        let (a, b) = (channel(&base, "10").await, channel(&base, "10").await);
+        assert_ne!(a, b);
+        register(&base, &a, "/Tank/Level", ("0", "0")).await;
+        assert_eq!(wait(&base, &b, 0).await.1["Value"], json!([]));
+        assert_eq!(
+            wait(&base, &a, 0).await.1["Value"][0]["Value"]["Value"],
+            1.5
+        );
+    }
+
+    /// "PublishInterval: … the maximum rate at which notifications can be
+    /// published to the queue" — changes in between are collected, not dropped.
+    #[tokio::test]
+    async fn publish_interval_limits_the_rate() {
+        let base = serve_with(SubscriptionConfig::default(), true, true).await;
+        let ch = channel(&base, "10").await;
+        let start = Instant::now();
+        register(&base, &ch, "/Tank/Level", ("0.01", "0.6")).await;
+        let (_, first) = wait(&base, &ch, 0).await;
+        let id = first["Value"][0]["Id"].as_i64().unwrap();
+        for value in ["2", "3"] {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            write_level(&base, value).await;
+        }
+        let (_, batch) = wait(&base, &ch, id).await;
+        assert!(start.elapsed() >= Duration::from_millis(600));
+        let values: Vec<_> = batch["Value"].as_array().unwrap().iter().collect();
+        assert_eq!(values.len(), 2, "{batch}");
+        assert_eq!(values[1]["Value"]["Value"], 3.0);
+    }
+
     /// "When MonitorInterval is defined to 0, property is polled at the rate of
     /// PublishInterval, and only the latest value change is returned".
     #[tokio::test]
@@ -949,6 +1102,90 @@ mod subscription_service {
         assert_eq!(rest["Value"], json!([all["Value"][2]]));
     }
 
+    /// "If this number is a valid reference to a Notification in the current
+    /// queue": an id the client never received must not delete anything.
+    #[tokio::test]
+    async fn undelivered_ids_acknowledge_nothing() {
+        let base = serve().await;
+        let ch = channel(&base, "10").await;
+        register(&base, &ch, "/Tank/Level", ("0", "0")).await;
+        for wrong in [1, 5, 1_000_000_000, 1_000_000_001, -1] {
+            let (_, body) = wait(&base, &ch, wrong).await;
+            assert_eq!(body["Value"].as_array().unwrap().len(), 1, "{wrong}");
+            // each answer delivers id 1, so the next ids stay unknown
+            if wrong == 1 {
+                assert_eq!(wait(&base, &ch, 1).await.1["Value"], json!([]));
+                register(&base, &ch, "/Tank/Level", ("0", "0")).await;
+            }
+        }
+    }
+
+    /// "the maximum amount of notifications a server can store" also covers
+    /// changes that still wait for the publish interval.
+    #[tokio::test]
+    async fn collected_changes_respect_the_queue_size() {
+        let base = serve().await;
+        let ch = channel(&base, "2").await;
+        register(&base, &ch, "/Tank/Level", ("0.005", "3600")).await;
+        let id = wait(&base, &ch, 0).await.1["Value"][0]["Id"]
+            .as_i64()
+            .unwrap();
+        for value in ["2", "3", "4", "5"] {
+            write_level(&base, value).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let (_, body) = wait(&base, &ch, id).await;
+        assert_eq!(body["Type"], "WoopsaNotificationsLostException", "{body}");
+    }
+
+    /// "The first call to this method by a client should also have the
+    /// LastNotificationId value of 0", later ones the id "it was last able to
+    /// process", and 0 again after WoopsaNotificationsLostException.
+    #[tokio::test]
+    async fn the_client_acknowledges_as_specified() {
+        let acknowledged = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&acknowledged);
+        let mut service = WoopsaObject::new(SERVICE);
+        service.add_method(
+            "CreateSubscriptionChannel",
+            WoopsaValueType::Integer,
+            vec![argument("NotificationQueueSize", WoopsaValueType::Integer)],
+            Arc::new(|_| Ok(1i64.into())),
+        );
+        service.add_method(
+            "WaitNotification",
+            WoopsaValueType::JsonData,
+            vec![
+                argument("SubscriptionChannel", WoopsaValueType::Integer),
+                argument("LastNotificationId", WoopsaValueType::Integer),
+            ],
+            Arc::new(move |args| {
+                let mut seen = seen.lock().unwrap();
+                seen.push(args["LastNotificationId"].as_i64()?);
+                match seen.len() {
+                    3 => Err(WoopsaError::notifications_lost("full")),
+                    n => WoopsaValue::from_json_value(json!([
+                        {"Id": n * 10, "SubscriptionId": 1, "Value": {"Value": 1, "Type": "Integer"}}
+                    ])),
+                }
+            }),
+        );
+        let mut root = WoopsaObject::root();
+        root.add_item(Arc::new(service));
+        let (_state, router) = build_router(root, SubscriptionConfig::default(), false, false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/woopsa", listener.local_addr().unwrap());
+        tokio::spawn(async move { woopsa::server::serve_http(listener, router).await });
+
+        let client = WoopsaClient::new(&base).unwrap();
+        let mut channel = SubscriptionChannel::create(&client, 5).await.unwrap();
+        for call in 1..=4 {
+            let result = channel.wait_notifications().await;
+            assert_eq!(result.is_err(), call == 3, "{result:?}");
+        }
+        assert_eq!(*acknowledged.lock().unwrap(), [0, 10, 20, 0]);
+    }
+
     /// "the server will delete old notifications and this method will throw a
     /// WoopsaNotificationsLostException. The client must acknowledge this error
     /// … with a LastNotificationId value of 0."
@@ -992,11 +1229,10 @@ mod subscription_service {
     async fn unused_channels_are_deleted() {
         let defaults = SubscriptionConfig::default();
         assert_eq!(defaults.channel_lifetime, Duration::from_secs(20 * 60));
-        let config = SubscriptionConfig {
-            wait_notification_timeout: Duration::from_millis(10),
-            channel_lifetime: Duration::from_millis(100),
-            channel_lifetime_check_interval: Duration::from_millis(20),
-        };
+        let mut config = defaults;
+        config.wait_notification_timeout = Duration::from_millis(10);
+        config.channel_lifetime = Duration::from_millis(100);
+        config.channel_lifetime_check_interval = Duration::from_millis(20);
         let base = serve_with(config, true, true).await;
         let ch = channel(&base, "10").await;
         assert_eq!(wait(&base, &ch, 0).await.0, 200);
@@ -1096,5 +1332,34 @@ mod multi_request {
         let read = json!({"Id": 1, "Verb": "read", "Path": "/Version"});
         let results = multi(&base, json!([read, read])).await;
         assert_eq!(results.as_array().unwrap().len(), 2);
+    }
+}
+
+mod matrix {
+    /// `docs/COMPATIBILITY.md` lists every test of this suite, and no other.
+    #[test]
+    fn lists_every_test() {
+        let mut module = "";
+        let mut is_test = false;
+        let mut tests = Vec::new();
+        for line in include_str!("spec_v1_2_1.rs").lines() {
+            if let Some(name) = line.strip_prefix("mod ") {
+                module = name.trim_end_matches(" {");
+            } else if line.trim().starts_with("#[tokio::test") {
+                is_test = true;
+            } else if let Some((_, name)) = line.split_once("async fn ").filter(|_| is_test) {
+                is_test = false;
+                tests.push(format!("{module}::{}", name.split('(').next().unwrap()));
+            }
+        }
+        let document = include_str!("../../docs/COMPATIBILITY.md");
+        let mut listed: Vec<_> = document
+            .lines()
+            .filter_map(|line| line.strip_suffix("` |")?.rsplit_once("| `"))
+            .map(|(_, name)| name.to_string())
+            .collect();
+        tests.sort();
+        listed.sort();
+        assert_eq!(listed, tests);
     }
 }

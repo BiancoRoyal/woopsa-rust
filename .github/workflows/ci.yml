@@ -16,7 +16,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -26,22 +26,70 @@ jobs:
         run: cargo clippy -- -D warnings
       - name: Clippy (all features)
         run: cargo clippy --all-features --all-targets -- -D warnings
-      - name: Test (default features)
-        run: cargo test
-      - name: Test (all features)
-        run: cargo test --all-features
-      - name: Compliance test tool against the Rust server
-        if: runner.os == 'Linux'
+      - name: Clippy (each feature alone)
+        shell: bash
         run: |
-          cargo build --all-features --bins --examples
-          target/debug/examples/weather_station 8085 &
-          curl --retry 20 --retry-delay 1 --retry-connrefused -sf http://127.0.0.1:8085/woopsa/meta
-          target/debug/woopsa-ctt http://127.0.0.1:8085/woopsa
+          for feature in "" server client tls machinery server,machinery client,machinery; do
+            cargo clippy --no-default-features --features "$feature" --all-targets -- -D warnings
+          done
+      - name: Test (default features)
+        run: cargo test --no-fail-fast
+      - name: Test (all features)
+        run: cargo test --all-features --no-fail-fast
+
+  soak:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Everything at once for a minute
+        run: cargo test --release --all-features --test soak -- --nocapture
+        env:
+          WOOPSA_SOAK_SECONDS: 60
 
   msrv:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.85.0
       - name: Check (all features, MSRV)
         run: cargo check --all-features
+
+  interop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Exchange data with the C# and JavaScript originals
+        run: interop/run.sh
+
+  machinery:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Compare the machines with OPC UA for Machinery
+        run: interop/machinery.sh
+
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      # check what users of the current stable Rust get, not the MSRV versions
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: allow
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Known vulnerabilities and unmaintained packages
+        run: cargo generate-lockfile && cargo audit --deny warnings

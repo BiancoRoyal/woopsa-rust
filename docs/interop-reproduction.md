@@ -1,85 +1,84 @@
-# Reproducing the interop results
-
-The results in [`COMPATIBILITY.md`](COMPATIBILITY.md) were produced with the
-`woopsa-ctt` compliance test tool against three servers. This document pins
-the exact commands so the run can be repeated.
-
-## Prerequisites
-
-- Rust stable (MSRV 1.85) — for the Rust server and the CTT
-- .NET SDK — for the C# reference server
-- Node.js — for the JavaScript reference server
-
-## 1. Rust server (this crate)
+# Reproducing the interoperability checks
 
 ```sh
-cargo run --example weather_station --features server 8085
+interop/run.sh
 ```
 
-## 2. C# reference server (DemoServer)
+builds everything, starts one server per row, exchanges real data and prints a
+line per check; exit code 0 means that all passed. It takes about a minute and
+needs cargo, the .NET 10 SDK, Node.js and curl. CI runs the same script.
 
-```sh
-git clone --depth 1 https://github.com/woopsa-protocol/Woopsa.git woopsa-cs
-cd woopsa-cs/Sources/DotNet/WoopsaDemoServer
-```
-
-Patches applied for the headless interop run (upstream PR candidates):
-
-| Patch | Reason |
+| Part | What it is |
 |---|---|
-| `<TargetFramework>net10.0</TargetFramework>` | netcoreapp3.1 is EOL; no code changes required to build |
-| `new WoopsaServer(root, 8899)` | fixed port for the harness |
-| interactive `Console.ReadLine()` loop → sleep loop | headless environments crash on `ReadLine` at EOF |
+| `examples/weather_station.rs` | Rust server |
+| `examples/interop_check.rs` | Rust client: all verbs, MultiRequest, subscriptions |
+| `src/bin/ctt.rs` (`woopsa-ctt`) | compliance test tool for any WOOPSA server |
+| `interop/csharp-client` | original C# `WoopsaClient`, compares every value sent and received |
+| `interop/csharp-server` | original C# `WoopsaServer` |
+| `interop/js-server` | original JavaScript `WoopsaServer` |
+
+The originals come from their official packages, unmodified. One exception: the
+C# client cannot be given a certificate to trust, so for HTTPS the program
+replaces its private `HttpClient`; the protocol code stays original.
+
+## Machines
 
 ```sh
-dotnet run   # serves on http://127.0.0.1:8899/woopsa/
+interop/machinery.sh
 ```
 
-## 3. JavaScript reference server
+compares the feature `machinery` with a real OPC UA server, see
+[COMPATIBILITY.md](COMPATIBILITY.md#compared-with-opc-ua). It needs cargo with
+the current stable Rust, the .NET 10 SDK and curl.
+
+| Part | What it is |
+|---|---|
+| `examples/machinery_server.rs` | a press as WOOPSA server |
+| `interop/opcua-machinery-server` | the same press as OPC UA server, made with the official .NET packages |
+| `interop/opcua-bridge` | provides the machines of an OPC UA server as WOOPSA machines; `compare`, `restart` and `woodworking` are the checks |
+
+The bridge uses neither encryption nor users for OPC UA, so it is for tests and
+trusted networks only.
+
+## Single parts
+
+All Rust programs and the C# client read `WOOPSA_USER`, `WOOPSA_PASS` and, for
+HTTPS, `WOOPSA_CA_FILE`.
 
 ```sh
-git clone --depth 1 https://github.com/woopsa-protocol/Woopsa.git woopsa-cs
-cd woopsa-cs/Sources/JavaScript/nodejs
-npm install                 # express, body-parser, basic-auth (pinned 2015 versions)
-# patch demos/simple-server.js: port 80 -> 8898
-node demos/simple-server.js # serves on http://127.0.0.1:8898/woopsa/
+cargo run --example weather_station --features server -- 8085
+cargo run --bin woopsa-ctt --features client -- http://127.0.0.1:8085/woopsa
+dotnet run --project interop/csharp-client -- http://127.0.0.1:8085/woopsa
+
+dotnet run --project interop/csharp-server -- 8899
+WOOPSA_URL=http://127.0.0.1:8899/woopsa cargo run --example interop_check --features server,client
+
+(cd interop/js-server && npm install && node server.js 8898)
 ```
 
-Note: the demo fluctuates `Temperature` every 20 ms — useful for subscription
-checks; it expects the trailing-slash meta URL (`/woopsa/meta/`).
+`woopsa-ctt` reports documented deviations of the reference servers as SKIP with
+the reason. Any FAIL means that the server under test does not conform.
 
-## 4. Run the CTT
+## Damaged requests
 
 ```sh
-cargo run --bin woopsa-ctt --features client -- http://127.0.0.1:8085/woopsa  # Rust
-cargo run --bin woopsa-ctt --features client -- http://127.0.0.1:8899/woopsa  # C#
-cargo run --bin woopsa-ctt --features client -- http://127.0.0.1:8898/woopsa  # JS
+WOOPSA_SEED=77 WOOPSA_ROUNDS=20000 cargo test --all-features --test malformed_input
 ```
 
-Exit code `0` = all checks green. Documented reference deviations report as
-SKIP, never as FAIL; any FAIL means non-conformance of the server under test.
+sends requests that are damaged at random: bytes of the whole request, form
+fields, and parts of job orders and filters. The server has to answer each one
+correctly or close the connection, and go on working. The same seed sends the
+same requests.
 
-## 5. Full Rust client ↔ C# server interop (beyond the CTT)
+## Soak test
 
 ```sh
-# with the C# server running on 8899:
-cargo run --example interop_check --features server,client
+WOOPSA_SOAK_SECONDS=3600 cargo test --release --all-features --test soak -- --nocapture
 ```
 
-Exercises meta/read/write/invoke, MultiRequest and the complete subscription
-cycle including change notifications against the reference server.
-
-## 6. C# client → Rust server
-
-The CTT uses this crate's own client and therefore cannot notice when a foreign
-client phrases its requests differently. This run sends real data with the
-original `WoopsaClient` and compares it with what the Rust server holds:
-
-```sh
-cargo run --example weather_station --features server 8085 &
-cd interop/csharp-client
-dotnet run -p:WoopsaDll=<woopsa-cs>/Sources/DotNet/WoopsaDemoServer/bin/Debug/net10.0/Woopsa.dll \
-  -- http://127.0.0.1:8085/woopsa
-```
-
-Expected last line: `C# CLIENT -> RUST SERVER: ALL OK`.
+500 subscriptions, half of them over connections that break every 3 seconds and
+half of them with TLS and a password, clients that disappear, attackers, calls,
+and a machine that works, all at once. Every
+value has to arrive exactly once, and memory, tasks and processor time must not
+grow. CI runs it for a minute and judges memory and tasks; processor time is only
+judged from 10 minutes on, because other programs disturb it.

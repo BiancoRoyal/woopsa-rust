@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Wire name of every error type, exactly as serialized by the C# reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WoopsaErrorType {
     /// Generic error inside the Woopsa server. → HTTP 500
     Exception,
@@ -67,6 +68,7 @@ impl std::fmt::Display for WoopsaErrorType {
 
 /// A runtime error inside a WOOPSA server, client or subscription.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum WoopsaError {
     /// Element not found; maps to HTTP 404 (`WoopsaNotFoundException`).
     #[error("Woopsa element not found: {0}")]
@@ -80,6 +82,12 @@ pub enum WoopsaError {
     /// Subscription channel is unknown or has been reset - `WoopsaInvalidSubscriptionChannelException`.
     #[error("Woopsa invalid subscription channel: {0}")]
     InvalidSubscriptionChannel(String),
+    /// Credentials are missing or wrong; maps to HTTP 401.
+    #[error("Woopsa access denied: {0}")]
+    Unauthorized(String),
+    /// Client only: the server could not be reached or did not answer.
+    #[error("Woopsa connection failed: {0}")]
+    Connection(String),
     /// Any other error inside the protocol; maps to HTTP 500 (`WoopsaException`).
     #[error("Woopsa error: {0}")]
     Other(String),
@@ -108,6 +116,18 @@ impl WoopsaError {
     #[must_use]
     pub fn invalid_subscription_channel(context: impl Into<String>) -> Self {
         WoopsaError::InvalidSubscriptionChannel(context.into())
+    }
+
+    /// Convenience constructor.
+    #[must_use]
+    pub fn unauthorized(context: impl Into<String>) -> Self {
+        WoopsaError::Unauthorized(context.into())
+    }
+
+    /// Convenience constructor.
+    #[must_use]
+    pub fn connection(context: impl Into<String>) -> Self {
+        WoopsaError::Connection(context.into())
     }
 
     /// Convenience constructor for the generic catch-all variant.
@@ -145,17 +165,20 @@ impl WoopsaError {
             WoopsaError::InvalidSubscriptionChannel(_) => {
                 WoopsaErrorType::InvalidSubscriptionChannel
             }
-            WoopsaError::Other(_) => WoopsaErrorType::Exception,
+            // No wire name of their own in the specification.
+            WoopsaError::Unauthorized(_) | WoopsaError::Connection(_) | WoopsaError::Other(_) => {
+                WoopsaErrorType::Exception
+            }
         }
     }
 
     /// Canonical HTTP status for this error.
-    #[cfg(feature = "server")]
     #[must_use]
-    pub fn http_status(&self) -> axum::http::StatusCode {
-        let code = self.error_type().http_status();
-        axum::http::StatusCode::from_u16(code)
-            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+    pub fn http_status(&self) -> u16 {
+        match self {
+            WoopsaError::Unauthorized(_) => 401,
+            _ => self.error_type().http_status(),
+        }
     }
 
     /// JSON error body per spec: `{"Error":true,"Message":"…","Type":"…"}`.

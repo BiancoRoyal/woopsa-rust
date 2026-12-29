@@ -1,0 +1,4 @@
+---
+# Counterparts for the interoperability test only, not part of the crate.
+exclude_paths:
+  - "interop/**"

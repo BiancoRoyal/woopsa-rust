@@ -34,9 +34,10 @@ fn root() -> WoopsaObject {
 async fn spawn() -> String {
     let (_state, router) = build_router(
         root(),
-        SubscriptionConfig {
-            wait_notification_timeout: Duration::from_millis(300),
-            ..SubscriptionConfig::default()
+        {
+            let mut config = SubscriptionConfig::default();
+            config.wait_notification_timeout = Duration::from_millis(300);
+            config
         },
         true,
         true,
@@ -44,7 +45,7 @@ async fn spawn() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+        let _ = woopsa::server::serve_http(listener, router).await;
     });
     format!("http://{addr}/woopsa")
 }

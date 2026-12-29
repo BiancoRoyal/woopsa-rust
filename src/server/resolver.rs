@@ -74,7 +74,7 @@ fn resolve_final<'a>(
 }
 
 fn not_found(segment: &str) -> WoopsaError {
-    WoopsaError::not_found(format!("Woopsa element not found : {segment}"))
+    WoopsaError::not_found(segment)
 }
 
 #[cfg(test)]

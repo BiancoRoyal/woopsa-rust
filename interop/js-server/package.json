@@ -1,0 +1,9 @@
+{
+  "name": "woopsa-interop-js-server",
+  "private": true,
+  "description": "The original JavaScript WoopsaServer as counterpart for woopsa-ctt",
+  "license": "MPL-2.0",
+  "dependencies": {
+    "woopsa": "1.1.9"
+  }
+}
