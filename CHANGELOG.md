@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.2.2 (2026-12-30)
+
+Still implements the WOOPSA specification 1.2.1; the public API is unchanged.
 
 ### Fixed
 
