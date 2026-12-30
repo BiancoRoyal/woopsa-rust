@@ -1,6 +1,6 @@
 [package]
 name = "woopsa"
-version = "1.2.1"
+version = "1.2.2"
 authors = ["Klaus Landsdorf (biancode)"]
 edition = "2024"
 rust-version = "1.85"

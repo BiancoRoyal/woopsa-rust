@@ -363,6 +363,31 @@ mod transport {
         assert!(seen.ends_with("\r\n\r\nvalue=1.5"), "{seen}");
     }
 
+    /// The C# server reads forms as ISO-8859-1 unless they name the encoding.
+    #[tokio::test]
+    async fn the_client_names_the_encoding_of_forms() {
+        for invoke in [false, true] {
+            let (base, seen) = record(r#"{"Value":"","Type":"Text"}"#).await;
+            let client = WoopsaClient::new(&base).unwrap();
+            if invoke {
+                let arguments = [("Name".to_string(), "Tür".into())].into();
+                client.invoke("/A", &arguments).await.unwrap();
+            } else {
+                client.write("/A", &"Tür".into()).await.unwrap();
+            }
+            let seen = seen.await.unwrap();
+            let types: Vec<_> = (seen.lines())
+                .filter(|line| line.to_lowercase().starts_with("content-type:"))
+                .collect();
+            assert_eq!(types.len(), 1, "{seen}");
+            assert!(
+                types[0].ends_with("application/x-www-form-urlencoded; charset=utf-8"),
+                "{seen}"
+            );
+            assert!(seen.ends_with("=T%C3%BCr"), "{seen}");
+        }
+    }
+
     /// "numbers need to use a "dot" (.) as the decimal separator, and must not
     /// have any thousand separators."
     #[tokio::test]

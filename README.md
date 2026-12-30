@@ -285,6 +285,8 @@ The version line targets **spec conformance**: a `woopsa` release `1.2.x`
 implements WOOPSA specification v1.2.x completely (every normative clause,
 including both native extensions, authenticated and unauthenticated operation).
 
+- **1.2.2** — the client names the encoding of forms, so that text outside
+  ASCII reaches the C# server intact
 - **1.2.1** — authentication, TLS, reconnecting client, a test for every
   normative clause, and the feature `machinery` with the information models of
   OPC UA for Machinery. [CHANGELOG.md](CHANGELOG.md) lists what changes for
