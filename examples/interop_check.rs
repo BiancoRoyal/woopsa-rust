@@ -121,6 +121,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "expected a 25.0 notification after the write"
     );
 
+    // 8. Characters outside ASCII, as a value and within JSON
+    for city in ["Zürich & Genève", "21 °C, 5 m³, 日本, 🦀"] {
+        client.write("/City", &city.into()).await?;
+        assert_eq!(client.read("/City").await?.as_text(), city);
+    }
+    let requests = serde_json::json!([{"Id": 1, "Verb": "write", "Path": "/City", "Value": "Tür"}]);
+    client.multi_request(requests).await?;
+    assert_eq!(client.read("/City").await?.as_text(), "Tür");
+    client.write("/City", &"Geneva".into()).await?;
+    println!("characters outside ASCII came back the same");
+
     println!("\nALL INTEROP CHECKS PASSED — Rust client ↔ C# reference server");
     Ok(())
 }

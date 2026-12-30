@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `WoopsaClient` names the character encoding of what it sends. The C# server
+  took the text for ISO-8859-1 and stored `Tür` as `TÃ¼r`.
+
 ## 1.2.1 (2026-12-29)
 
 Implements the WOOPSA specification 1.2.1 completely.

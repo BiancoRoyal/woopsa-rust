@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use base64::Engine as _;
-use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde_json::Value;
 
 use crate::error::WoopsaError;
@@ -216,6 +216,17 @@ impl WoopsaClient {
         builder.timeout(self.request_timeout)
     }
 
+    /// Names the encoding, because the C# server otherwise reads ISO-8859-1.
+    fn post(&self, url: &str, form: &impl serde::Serialize) -> reqwest::RequestBuilder {
+        // Before `form`, which would add a header of its own.
+        self.request(reqwest::Method::POST, url)
+            .header(
+                CONTENT_TYPE,
+                "application/x-www-form-urlencoded; charset=utf-8",
+            )
+            .form(form)
+    }
+
     /// `GET {base}/meta/{path}` — object metadata.
     pub async fn meta(&self, path: &str) -> Result<Value, WoopsaError> {
         // Reference servers differ on the root meta URL: the C# server serves
@@ -243,8 +254,7 @@ impl WoopsaClient {
         let url = self.url("write", path)?;
         let form = [("value", value.as_text())];
         let response = self
-            .request(reqwest::Method::POST, &url)
-            .form(&form)
+            .post(&url, &form)
             .send()
             .await
             .map_err(connection_error)?;
@@ -279,8 +289,7 @@ impl WoopsaClient {
             .map(|(k, v)| (k.clone(), v.as_text().to_string()))
             .collect();
         let response = self
-            .request(reqwest::Method::POST, &url)
-            .form(&form)
+            .post(&url, &form)
             .send()
             .await
             .map_err(connection_error)?;

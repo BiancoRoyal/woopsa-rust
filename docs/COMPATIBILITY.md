@@ -14,6 +14,8 @@ supported by that reference
 | `GET …/meta` (root, no trailing slash) | ✅ | ✅ | ❌ 404 |
 | `GET …/meta/` (trailing slash) | ✅ (tolerated) | ✅ | ✅ (their canonical form) |
 | Form-urlencoded POST (`write`, `invoke`) | ✅ | ✅ | ✅ |
+| Encoding of forms that name none | UTF-8 | ISO-8859-1 | UTF-8 |
+| Encoding named by the client | ✅ `charset=utf-8` | ✅ `charset=utf-8` | not checked |
 | Write form field name | accepts `value` and `Value` | sends `Value`, accepts any case | sends `value` |
 | Unroutable URL | 404 with JSON error envelope | 404 HTML page | not checked |
 | `Cache-Control: no-cache, no-store` | ✅ | ✅ | not set |
@@ -73,8 +75,9 @@ echoes it.
 | Channel idle sweeping (lifetime) | ✅ 20 min (configurable) | ✅ 20 min | ✅ interval cleanup |
 | `WaitNotification` answers after ≤ 5 s when idle | ✅ | ✅ | ❌ **long-poll held open** (observed >20 s despite the 5 s timeout in source) |
 
-The JS `WaitNotification` stall is a reference-implementation defect (its
-timeout callback does not complete the HTTP response). The Rust client's
+The JS `WaitNotification` stall is a reference-implementation defect: it takes
+the `close` event of the request for a client that has gone, but since Node.js 16
+that event also follows a request that was read completely. The Rust client's
 per-request timeout (`WoopsaClient::with_request_timeout`) guards against it;
 the CTT classifies the resulting timeout as SKIP (server deviation),
 not FAIL.
@@ -202,6 +205,7 @@ Every normative clause of [version 1.2.1](SPEC-SNAPSHOT.md) and the test in
 | Transport | Only GET and POST are used | `transport::other_http_methods_are_rejected` |
 | Transport | `read` and `meta` use GET | `transport::read_and_meta_use_get` |
 | Transport | `write` and `invoke` use POST, form-urlencoded | `transport::write_and_invoke_use_form_encoded_post` |
+| Transport | Not specified: the encoding of forms; the client names UTF-8 | `transport::the_client_names_the_encoding_of_forms` |
 | Transport | Numbers use a dot, no thousand separators | `transport::numbers_use_a_dot_and_no_thousand_separators` |
 | Serialization | Null | `serialization::null_is_json_null` |
 | Serialization | Integer, Real | `serialization::integer_and_real_are_json_numbers` |
@@ -259,7 +263,7 @@ under any one-segment route prefix, ignores the `Content-Type` of a request, and
 ignores `Value` and `Arguments` of a MultiRequest entry whose verb does not use
 them.
 
-## Conformance summary (2026-12-28)
+## Conformance summary (2026-12-29)
 
 `interop/run.sh` exchanges real data with the original implementations from
 their official packages (NuGet `Woopsa` 1.3.2, npm `woopsa` 1.1.9); CI runs it.
@@ -268,9 +272,9 @@ their official packages (NuGet `Woopsa` 1.3.2, npm `woopsa` 1.1.9); CI runs it.
 |---|---|---|---|
 | C# client → Rust server | ✅ | ✅ | ✅ |
 | Rust client → C# server | ✅ | ✅ | not built in |
-| CTT → Rust server | 20 passed | 22 passed | 22 passed |
-| CTT → C# server | 18 passed, 2 skipped | 20 passed, 2 skipped | not built in |
-| CTT → JavaScript server | 14 passed, 5 skipped | 16 passed, 5 skipped | not built in |
+| CTT → Rust server | 22 passed | 24 passed | 24 passed |
+| CTT → C# server | 20 passed, 2 skipped | 22 passed, 2 skipped | not built in |
+| CTT → JavaScript server | 16 passed, 5 skipped | 18 passed, 5 skipped | not built in |
 
 Skipped are deviations of the reference servers: C# answers malformed writes
 with 500 and lets a client acknowledge notifications it has not received.
